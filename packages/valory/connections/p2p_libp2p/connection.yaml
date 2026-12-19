@@ -49,8 +49,8 @@ fingerprint:
   libp2p_node/dht/monitoring/file.go: bafybeifmj5vvaacy4potovdkiqvektaymntsbun6i4niaehj5af3nhu64e
   libp2p_node/dht/monitoring/prometheus.go: bafybeibgmu5h7hl2ygzfw3lvg4eaihzrnyqacc4zvjxzpk2b6xb7c3yrrq
   libp2p_node/dht/monitoring/service.go: bafybeicgbzqxi4jpae3w4es4owhdt63rd4limt4o46gbdanaia2buxddhy
-  libp2p_node/go.mod: bafybeif22d7py6pzskacndinxpeswhxul6jjgi5vo7ha5cv6gpqxbxfzry
-  libp2p_node/go.sum: bafybeie54rc6mfmeboz25myllb5eqd57akhj5jo6tc5gwri5fw5q337coq
+  libp2p_node/go.mod: bafybeieiuen4t6dq4vgxzgl6hocuv5vbsegjinbalkpccra25tv5bwuewe
+  libp2p_node/go.sum: bafybeiaedum6bnfha5u55a3jyyun2ut2y6qaflvmhbsbcfbz325ccejirq
   libp2p_node/libp2p_node: bafybeigywp2ajrrl5knupteqbyncflk4chxemsptjly2gesj3p3k5wz3vm
   libp2p_node/libp2p_node.go: bafybeidlrp77xdocjddey6mbnqpsvdtughhvi7wq3dbducbe4cetkoze2q
   libp2p_node/link: bafybeifuo6aafgbc72npli5d7p4dunjkgcygalrkhcqdcvz6dghjabd7ou
