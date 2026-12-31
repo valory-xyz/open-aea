@@ -21,6 +21,7 @@
 
 import gzip
 import importlib.util
+import io
 import json
 import sys
 import tempfile
@@ -39,6 +40,7 @@ from aea_ledger_ethereum.chainlist import (
     DOWNLOAD_RETRY_DELAY,
     DOWNLOAD_TIMEOUT,
     MAX_CHAINLIST_CANDIDATES,
+    MAX_REPLY_BYTES,
     RPCNode,
     _SharedList,
     _filter_candidates,
@@ -155,7 +157,17 @@ class TestProbeRpc:
 
     @pytest.mark.parametrize(
         "chain_id",
-        [None, "", "gnosis", "64", "0x_64", CHAIN_ID, {}, TimeoutError("timed out")],
+        [
+            None,
+            "",
+            "gnosis",
+            "64",
+            "0x_64",
+            "0x6_4",
+            CHAIN_ID,
+            {},
+            TimeoutError("timed out"),
+        ],
     )
     def test_probe_rejects_unreadable_chain_id(self, chain_id: Any) -> None:
         """A missing, malformed or failed chain ID leaves the RPC out."""
@@ -199,9 +211,19 @@ class TestProbeRpc:
         ):
             result = probe_rpc(RPC_URL, CHAIN_ID, timeout=5.0)
         assert [call.kwargs["timeout"] for call in urlopen.call_args_list] == timeouts
-        is_in_time = len(timeouts) == 2
-        assert (result is not None) == is_in_time
-        assert (f"left out {RPC_URL}: no time left" in caplog.text) != is_in_time
+        is_left_out = len(timeouts) == 1
+        assert (result is None) == is_left_out
+        assert (f"left out {RPC_URL}: no time left" in caplog.text) == is_left_out
+
+    def test_probe_rejects_oversized_reply(self) -> None:
+        """A reply is read up to a limit, and a longer one leaves the RPC out."""
+        padding = " " * MAX_REPLY_BYTES
+        body = io.BytesIO(f'{{"result": "{hex(CHAIN_ID)}"{padding}}}'.encode())
+        response = _response(None)
+        response.read.side_effect = body.read
+        with patch(URLOPEN, return_value=response):
+            assert probe_rpc(RPC_URL, CHAIN_ID) is None
+        assert body.tell() == MAX_REPLY_BYTES
 
 
 # ---------------------------------------------------------------------------
@@ -250,6 +272,18 @@ class TestFilterCandidates:
         ]
         result = _filter_candidates(nodes, set())
         assert result == ["https://good.com"]
+
+    @pytest.mark.parametrize("url", [5, None, "https://[bad"])
+    def test_unusable_url_is_left_out(
+        self, url: Any, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """An unusable URL is left out; the other RPCs of its chain are kept."""
+        rpc_list = [{"chainId": CHAIN_ID, "rpc": [{"url": url}, {"url": RPC_URL}]}]
+        with patch(URLOPEN, side_effect=FakeNetwork(rpc_list)), caplog.at_level(
+            "DEBUG"
+        ):
+            assert enrich_rpc_urls([], chain_id=CHAIN_ID) == [RPC_URL]
+        assert f"left out {url!r}: not an HTTPS URL" in caplog.text
 
     def test_filters_templates(self) -> None:
         """Template URLs are filtered out."""
@@ -421,7 +455,7 @@ class TestChainlistRPC:
         mock_get_rpcs: MagicMock,
         caplog: pytest.LogCaptureFixture,
     ) -> None:
-        """Returns empty when all probes fail, without naming a cause."""
+        """Returns empty and logs a warning when all probes fail."""
         mock_get_rpcs.return_value = [
             RPCNode(url="https://dead.com", is_working=True),
         ]
@@ -509,9 +543,10 @@ class TestFetchData:
             [],
             {"error": "rate limited"},
             ["rate limited"],
-            ["bad", *RPC_LIST],
             [{"error": "rate limited"}],
+            [{"chainId": str(CHAIN_ID), "rpc": []}],
             [{"chainId": CHAIN_ID, "rpc": None}],
+            [{"chainId": CHAIN_ID, "rpc": {}}],
             [{"chainId": CHAIN_ID, "rpc": [RPC_URL]}],
         ],
     )
@@ -531,6 +566,33 @@ class TestFetchData:
             clock.return_value += DOWNLOAD_RETRY_DELAY
             ChainlistRPC().fetch_data()
             assert network.downloads == 3
+
+    @pytest.mark.parametrize(
+        "entry", ["bad", {"chainId": 7, "rpc": None}, {"chainId": "7", "rpc": []}]
+    )
+    def test_malformed_entry_is_left_out(
+        self, entry: Any, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """A malformed entry is left out; the other chains are kept."""
+        with patch(
+            URLOPEN, side_effect=FakeNetwork([entry, *RPC_LIST])
+        ), caplog.at_level("INFO"):
+            assert _SharedList().get() == RPC_LIST
+        assert "left out 1 malformed entries" in caplog.text
+
+    def test_chain_without_rpcs_is_kept(self) -> None:
+        """A chain that lists no RPCs is a valid entry."""
+        rpc_list = [{"chainId": 1}, *RPC_LIST]
+        with patch(URLOPEN, side_effect=FakeNetwork(rpc_list)):
+            assert _SharedList().get() == rpc_list
+
+    def test_unusable_list_is_quoted_in_the_warning(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """The warning shows the start of a reply that has no chains."""
+        with patch(URLOPEN, side_effect=FakeNetwork({"error": "rate limited"})):
+            assert _SharedList().get() == []
+        assert "no list of chains in {'error': 'rate limited'}" in caplog.text
 
     def test_stalled_download_is_given_up(
         self, caplog: pytest.LogCaptureFixture

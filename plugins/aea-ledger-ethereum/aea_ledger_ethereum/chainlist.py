@@ -40,9 +40,11 @@ import urllib.parse
 import urllib.request
 from concurrent.futures import Future, wait
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple, TypeVar
 
 _logger = logging.getLogger(__name__)
+
+T = TypeVar("T")
 
 # -- Constants -----------------------------------------------------------------
 
@@ -53,6 +55,8 @@ DOWNLOAD_RETRY_DELAY = 300  # seconds between attempts after a failed download
 MAX_CHAINLIST_CANDIDATES = 15
 PROBE_TIMEOUT = 5.0  # seconds per probe
 PROBE_ALL_TIMEOUT = 15.0  # seconds for all probes together
+MAX_REPLY_BYTES = 65536  # read at most this much of an RPC reply
+MAX_LOGGED_REPLY = 200  # characters of an unusable reply to log
 MAX_BLOCK_LAG = 10  # blocks behind median → stale
 MAX_RPCS = 20  # don't enrich beyond this
 
@@ -70,9 +74,17 @@ def _is_template_url(url: str) -> bool:
     return "${" in url or "{" in url
 
 
-def _run_in_daemon(task: Callable[..., Any], *args: Any) -> Future:
+def _is_https_url(url: Any) -> bool:
+    """Return True if *url* is a readable HTTPS URL."""
+    try:
+        return isinstance(url, str) and urllib.parse.urlparse(url).scheme == "https"
+    except ValueError:
+        return False
+
+
+def _run_in_daemon(task: Callable[..., T], *args: Any) -> "Future[T]":
     """Run *task* on a daemon thread, which never holds up process exit."""
-    future: Future = Future()
+    future: "Future[T]" = Future()
 
     def run() -> None:
         try:
@@ -95,10 +107,10 @@ def _call_rpc(url: str, method: str, timeout: float) -> int:
         headers={"Content-Type": "application/json"},
     )
     with urllib.request.urlopen(req, timeout=timeout) as resp:  # nosec B310
-        reply = json.loads(resp.read())
+        reply = json.loads(resp.read(MAX_REPLY_BYTES))
     result = str(reply.get("result"))
     if not re.fullmatch("0x[0-9a-fA-F]+", result):
-        raise ValueError(f"{method} replied {str(reply)[:200]}")
+        raise ValueError(f"{method} replied {str(reply)[:MAX_LOGGED_REPLY]}")
     return int(result, 16)
 
 
@@ -166,7 +178,8 @@ def _filter_candidates(
     candidates: List[str] = []
     for node in nodes:
         url = node.url
-        if urllib.parse.urlparse(url).scheme != "https":
+        if not _is_https_url(url):
+            _logger.debug("ChainList: left out %r: not an HTTPS URL", url)
             continue
         if _is_template_url(url):
             continue
@@ -184,7 +197,7 @@ def _probe_candidates(
     """Probe candidates in parallel, return those that pass in time."""
     futures = [_run_in_daemon(probe_rpc, url, chain_id) for url in candidates]
     done, _ = wait(futures, timeout=PROBE_ALL_TIMEOUT)
-    results = []
+    results: List[Tuple[str, float, int]] = []
     for url, future in zip(candidates, futures):
         if future not in done:
             _logger.debug("ChainList: left out %s: its probe did not finish", url)
@@ -228,7 +241,7 @@ def _rank_and_select(
 
 
 def _is_chain(entry: Any) -> bool:
-    """Return True if *entry* has the fields that are read from it."""
+    """Return True if *entry* has an integer chain ID and any RPCs are objects."""
     if not isinstance(entry, dict) or not isinstance(entry.get("chainId"), int):
         return False
     rpcs = entry.get("rpc", [])
@@ -236,17 +249,23 @@ def _is_chain(entry: Any) -> bool:
 
 
 def _download_list() -> List[Dict[str, Any]]:
-    """Download the list of chains and check its shape."""
-    # Compressed, the list is about a sixth of its size, so slow links finish in time.
+    """Download the list of chains, leaving out malformed entries."""
+    # Compressed, so that slow links finish within DOWNLOAD_TIMEOUT.
     req = urllib.request.Request(CHAINLIST_URL, headers={"Accept-Encoding": "gzip"})
     with urllib.request.urlopen(req, timeout=DOWNLOAD_TIMEOUT) as resp:  # nosec B310
         body = resp.read()
         if resp.headers.get("Content-Encoding") == "gzip":
             body = gzip.decompress(body)
     data = json.loads(body)
-    if not isinstance(data, list) or not data or not all(map(_is_chain, data)):
-        raise ValueError("the reply is not a list of chains")
-    return data
+    entries = data if isinstance(data, list) else []
+    chains = [entry for entry in entries if _is_chain(entry)]
+    if not chains:
+        raise ValueError(f"no list of chains in {str(data)[:MAX_LOGGED_REPLY]}")
+    if len(chains) < len(entries):
+        _logger.info(
+            "ChainList: left out %d malformed entries", len(entries) - len(chains)
+        )
+    return chains
 
 
 class _SharedList:

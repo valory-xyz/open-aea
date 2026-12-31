@@ -40,6 +40,18 @@ seconds per probe
 
 seconds for all probes together
 
+<a id="plugins.aea-ledger-ethereum.aea_ledger_ethereum.chainlist.MAX_REPLY_BYTES"></a>
+
+#### MAX`_`REPLY`_`BYTES
+
+read at most this much of an RPC reply
+
+<a id="plugins.aea-ledger-ethereum.aea_ledger_ethereum.chainlist.MAX_LOGGED_REPLY"></a>
+
+#### MAX`_`LOGGED`_`REPLY
+
+characters of an unusable reply to log
+
 <a id="plugins.aea-ledger-ethereum.aea_ledger_ethereum.chainlist.MAX_BLOCK_LAG"></a>
 
 #### MAX`_`BLOCK`_`LAG
