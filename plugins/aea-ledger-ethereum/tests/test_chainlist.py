@@ -218,6 +218,14 @@ class TestProbeRpc:
         assert f"left out {RPC_URL}: " in caplog.text
         assert reason in caplog.text
 
+    def test_probe_accepts_the_largest_number(self) -> None:
+        """A number of 64 hex digits, the most an EVM value has, is read."""
+        network = FakeNetwork(eth_blockNumber="0x" + "f" * 64)
+        with patch(URLOPEN, side_effect=network):
+            result = probe_rpc(RPC_URL, CHAIN_ID)
+        assert result is not None
+        assert result[2] == 2**256 - 1
+
     @pytest.mark.parametrize(
         ("clock", "timeouts"),
         [([0.0, 2.0, 2.5], [5.0, 3.0]), ([0.0, 5.0], [5.0])],
@@ -632,29 +640,36 @@ class TestFetchData:
         assert request.get_header("Accept-encoding") == "gzip"
 
     @pytest.mark.parametrize("is_gzip", [False, True])
-    @pytest.mark.parametrize("extra", [0, 1])
-    def test_list_is_read_up_to_a_limit(
-        self, is_gzip: bool, extra: int, caplog: pytest.LogCaptureFixture
+    @pytest.mark.parametrize("size, expected", [(1000, RPC_LIST), (1001, [])])
+    def test_list_over_the_limit_is_not_used(
+        self,
+        is_gzip: bool,
+        size: int,
+        expected: List[Dict[str, Any]],
+        caplog: pytest.LogCaptureFixture,
     ) -> None:
         """A list over the limit, measured after unpacking, isn't used."""
-        limit = 1000
-        data = json.dumps(RPC_LIST).encode().ljust(limit + extra)
-        body = io.BytesIO(
-            gzip.compress(data) if is_gzip else data + b" " * limit * extra
-        )
+        data = json.dumps(RPC_LIST).encode().ljust(size)
+        body = io.BytesIO(gzip.compress(data) if is_gzip else data)
         response = _streamed_response(body, is_gzip)
-        with patch("aea_ledger_ethereum.chainlist.MAX_CHAINLIST_BYTES", limit), patch(
+        with patch("aea_ledger_ethereum.chainlist.MAX_CHAINLIST_BYTES", 1000), patch(
             URLOPEN, return_value=response
         ):
-            assert _SharedList().get() == ([] if extra else RPC_LIST)
-        assert ("the list is over 1000 bytes" in caplog.text) == bool(extra)
-        if not is_gzip:
-            assert body.tell() == limit + extra
+            assert _SharedList().get() == expected
+        assert ("the list is over 1000 bytes" in caplog.text) == (expected == [])
 
-    def test_unpacking_stops_at_the_limit(self) -> None:
-        """The rest of a compressed reply that is too long isn't even received."""
-        body = io.BytesIO(gzip.compress(os.urandom(2**20)))
-        response = _streamed_response(body, is_gzip=True)
+    def test_a_list_of_3_mb_is_used(self) -> None:
+        """The limit leaves room for a list larger than the current one."""
+        body = io.BytesIO(json.dumps(RPC_LIST).encode().ljust(3 * 2**20))
+        with patch(URLOPEN, return_value=_streamed_response(body)):
+            assert _SharedList().get() == RPC_LIST
+
+    @pytest.mark.parametrize("is_gzip", [False, True])
+    def test_reading_stops_at_the_limit(self, is_gzip: bool) -> None:
+        """The rest of a reply that is too long isn't even received."""
+        data = os.urandom(2**20)
+        body = io.BytesIO(gzip.compress(data) if is_gzip else data)
+        response = _streamed_response(body, is_gzip)
         with patch("aea_ledger_ethereum.chainlist.MAX_CHAINLIST_BYTES", 1000), patch(
             URLOPEN, return_value=response
         ):
