@@ -452,7 +452,7 @@ class TestChainlistRPC:
         assert "end" not in caplog.text
 
     def test_rpc_without_a_url_is_left_out(self) -> None:
-        """An RPC without a URL is left out; the other RPCs of its chain are kept."""
+        """The other RPCs of its chain are kept."""
         rpc_list = [{"chainId": CHAIN_ID, "rpc": [{}, {"url": RPC_URL}]}]
         with patch(URLOPEN, side_effect=FakeNetwork(rpc_list)):
             assert enrich_rpc_urls([], chain_id=CHAIN_ID) == [RPC_URL]
