@@ -20,7 +20,7 @@ memory, one copy per process.
 
 #### DOWNLOAD`_`TIMEOUT
 
-seconds
+seconds for the whole download
 
 <a id="plugins.aea-ledger-ethereum.aea_ledger_ethereum.chainlist.DOWNLOAD_RETRY_DELAY"></a>
 
@@ -73,7 +73,7 @@ Probe *url* for its chain ID and latest block.
 
 **Returns**:
 
-(url, latency_ms, block_number), or None unless it serves chain_id.
+(url, latency_ms, block_number), or None if any check fails.
 
 <a id="plugins.aea-ledger-ethereum.aea_ledger_ethereum.chainlist.RPCNode"></a>
 

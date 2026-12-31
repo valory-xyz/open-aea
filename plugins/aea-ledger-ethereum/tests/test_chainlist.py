@@ -36,6 +36,7 @@ from aea_ledger_ethereum.chainlist import (
     CHAINLIST_URL,
     ChainlistRPC,
     DOWNLOAD_RETRY_DELAY,
+    DOWNLOAD_TIMEOUT,
     MAX_CHAINLIST_CANDIDATES,
     RPCNode,
     _SharedList,
@@ -152,7 +153,8 @@ class TestProbeRpc:
             assert probe_rpc(RPC_URL, CHAIN_ID) is None
 
     @pytest.mark.parametrize(
-        "chain_id", [None, "", "gnosis", CHAIN_ID, {}, TimeoutError("timed out")]
+        "chain_id",
+        [None, "", "gnosis", "64", "0x_64", CHAIN_ID, {}, TimeoutError("timed out")],
     )
     def test_probe_rejects_unreadable_chain_id(self, chain_id: Any) -> None:
         """A missing, malformed or failed chain ID leaves the RPC out."""
@@ -160,25 +162,37 @@ class TestProbeRpc:
             assert probe_rpc(RPC_URL, CHAIN_ID) is None
 
     @pytest.mark.parametrize("block", [None, "0x0", TimeoutError("timed out")])
-    def test_probe_rejects_unreadable_block(self, block: Any) -> None:
+    def test_probe_rejects_unreadable_block(
+        self, block: Any, caplog: pytest.LogCaptureFixture
+    ) -> None:
         """A missing, zero or failed block number leaves the RPC out."""
-        with patch(URLOPEN, side_effect=FakeNetwork(eth_blockNumber=block)):
+        with patch(
+            URLOPEN, side_effect=FakeNetwork(eth_blockNumber=block)
+        ), caplog.at_level("DEBUG"):
             assert probe_rpc(RPC_URL, CHAIN_ID) is None
+        assert f"left out {RPC_URL}: " in caplog.text
 
     @pytest.mark.parametrize(
         ("clock", "timeouts"),
         [([0.0, 2.0, 2.5], [5.0, 3.0]), ([0.0, 5.0], [5.0])],
     )
     def test_probe_requests_share_the_timeout(
-        self, clock: List[float], timeouts: List[float]
+        self,
+        clock: List[float],
+        timeouts: List[float],
+        caplog: pytest.LogCaptureFixture,
     ) -> None:
         """The block request gets what the chain ID request left, if anything."""
         with patch(
             "aea_ledger_ethereum.chainlist.time.monotonic", side_effect=clock
-        ), patch(URLOPEN, side_effect=FakeNetwork()) as urlopen:
+        ), patch(URLOPEN, side_effect=FakeNetwork()) as urlopen, caplog.at_level(
+            "DEBUG"
+        ):
             result = probe_rpc(RPC_URL, CHAIN_ID, timeout=5.0)
         assert [call.kwargs["timeout"] for call in urlopen.call_args_list] == timeouts
-        assert (result is not None) == (len(timeouts) == 2)
+        is_in_time = len(timeouts) == 2
+        assert (result is not None) == is_in_time
+        assert (f"left out {RPC_URL}: no time left" in caplog.text) != is_in_time
 
 
 # ---------------------------------------------------------------------------
@@ -255,6 +269,44 @@ class TestFilterCandidates:
         ]
         result = _filter_candidates(nodes, set())
         assert len(result) == MAX_CHAINLIST_CANDIDATES
+
+
+# ---------------------------------------------------------------------------
+# _probe_candidates
+# ---------------------------------------------------------------------------
+
+
+class TestProbeCandidates:
+    """Tests for _probe_candidates."""
+
+    def test_stuck_probe_keeps_other_results(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """A probe that hangs is left behind; the RPCs that passed are kept."""
+        stuck_url = "https://stuck.example"
+        is_released = threading.Event()
+        is_stuck_probe_over = threading.Event()
+        is_daemon: List[bool] = []
+
+        def probe(url: str, chain_id: int) -> Tuple[str, float, int]:
+            is_daemon.append(threading.current_thread().daemon)
+            if url == stuck_url:
+                is_released.wait(timeout=10)
+                is_stuck_probe_over.set()
+            return (url, 1.0, 100)
+
+        with patch("aea_ledger_ethereum.chainlist.PROBE_ALL_TIMEOUT", 0.2), patch(
+            "aea_ledger_ethereum.chainlist.probe_rpc", side_effect=probe
+        ), caplog.at_level("DEBUG"):
+            try:
+                results = chainlist._probe_candidates([stuck_url, RPC_URL], CHAIN_ID)
+                assert not is_stuck_probe_over.is_set()
+            finally:
+                is_released.set()
+
+        assert [url for url, _, _ in results] == [RPC_URL]
+        assert is_daemon == [True, True]
+        assert f"left out {stuck_url}: its probe did not finish" in caplog.text
 
 
 # ---------------------------------------------------------------------------
@@ -355,15 +407,19 @@ class TestChainlistRPC:
     @patch.object(ChainlistRPC, "get_rpcs")
     @patch("aea_ledger_ethereum.chainlist.probe_rpc")
     def test_returns_empty_when_all_probes_fail(
-        self, mock_probe: MagicMock, mock_get_rpcs: MagicMock
+        self,
+        mock_probe: MagicMock,
+        mock_get_rpcs: MagicMock,
+        caplog: pytest.LogCaptureFixture,
     ) -> None:
-        """Returns empty when all probes fail."""
+        """Returns empty when all probes fail, without naming a cause."""
         mock_get_rpcs.return_value = [
             RPCNode(url="https://dead.com", is_working=True),
         ]
         mock_probe.return_value = None
         cl = ChainlistRPC()
         assert cl.get_validated_rpcs(100, existing_rpcs=[]) == []
+        assert "none of 1 candidates passed the probe for chain 100" in caplog.text
 
 
 # ---------------------------------------------------------------------------
@@ -401,10 +457,11 @@ class TestFetchData:
     def test_list_reused_within_ttl(self) -> None:
         """A second provider reuses a list that has not expired."""
         network = FakeNetwork(RPC_LIST)
-        with patch(URLOPEN, side_effect=network):
+        with patch(URLOPEN, side_effect=network) as urlopen:
             ChainlistRPC().fetch_data()
             assert ChainlistRPC().get_rpcs(CHAIN_ID)
         assert network.downloads == 1
+        assert urlopen.call_args.kwargs["timeout"] == DOWNLOAD_TIMEOUT
 
     def test_force_refresh_downloads_again(self) -> None:
         """A forced refresh downloads even when the list is recent."""
@@ -426,7 +483,10 @@ class TestFetchData:
             assert ChainlistRPC().get_rpcs(CHAIN_ID)
         assert network.downloads == 2
 
-    @pytest.mark.parametrize("reply", [None, [], {"error": "rate limited"}])
+    @pytest.mark.parametrize(
+        "reply",
+        [None, [], {"error": "rate limited"}, ["rate limited"], ["bad", *RPC_LIST]],
+    )
     def test_refresh_failure_keeps_list_in_memory(self, reply: Any) -> None:
         """After a failed refresh the older list is used, and still probed."""
         network = FakeNetwork(RPC_LIST)
@@ -444,30 +504,31 @@ class TestFetchData:
             ChainlistRPC().fetch_data()
             assert network.downloads == 3
 
-    def test_stuck_probe_keeps_other_results(self) -> None:
-        """A probe that hangs is left out; the RPCs that passed are kept."""
-        stuck_url = "https://stuck.example"
-        is_finished = threading.Event()
+    def test_stalled_download_is_given_up(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """A download that never ends is given up, and retried later."""
+        is_released = threading.Event()
+        is_daemon: List[bool] = []
 
-        def probe(url: str, chain_id: int) -> Tuple[str, float, int]:
-            if url == stuck_url:
-                is_finished.wait(timeout=10)
-            return (url, 1.0, 100)
+        def stalled_network(request: Any, timeout: Optional[float] = None) -> MagicMock:
+            is_daemon.append(threading.current_thread().daemon)
+            is_released.wait(timeout=10)
+            return _response(RPC_LIST)
 
-        with patch("aea_ledger_ethereum.chainlist.PROBE_ALL_TIMEOUT", 0.2), patch(
-            "aea_ledger_ethereum.chainlist.probe_rpc", side_effect=probe
-        ):
-            results = chainlist._probe_candidates([stuck_url, RPC_URL], CHAIN_ID)
-        is_finished.set()
-
-        assert [url for url, _, _ in results] == [RPC_URL]
-
-    def test_stalled_download_does_not_block_others(self) -> None:
-        """A caller stops waiting for a stalled download and goes on."""
         shared = _SharedList()
-        with patch("aea_ledger_ethereum.chainlist.DOWNLOAD_TIMEOUT", 0.01):
-            with shared._lock:
+        with patch("aea_ledger_ethereum.chainlist.DOWNLOAD_TIMEOUT", 0.05), patch(
+            URLOPEN, side_effect=stalled_network
+        ), caplog.at_level("WARNING"):
+            try:
                 assert shared.get() == []
+                assert shared.get() == []
+                assert not is_released.is_set()
+            finally:
+                is_released.set()
+
+        assert is_daemon == [True]
+        assert "Chainlist download failed, no backup RPCs: TimeoutError" in caplog.text
 
     @pytest.mark.parametrize("rpc_list", [RPC_LIST, None])
     def test_list_concurrent_access(self, rpc_list: Any) -> None:
@@ -482,12 +543,14 @@ class TestFetchData:
 
             def __init__(self) -> None:
                 self._lock = threading.Lock()
-                self.release = self._lock.release
 
-            def acquire(self, timeout: float) -> bool:
+            def __enter__(self) -> None:
                 if is_downloading.is_set():
                     is_second_waiting.set()
-                return self._lock.acquire(timeout=timeout)
+                self._lock.acquire()
+
+            def __exit__(self, *_: Any) -> None:
+                self._lock.release()
 
         def slow_network(request: Any, timeout: Optional[float] = None) -> MagicMock:
             is_downloading.set()
