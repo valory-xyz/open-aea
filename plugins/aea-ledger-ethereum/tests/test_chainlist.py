@@ -20,13 +20,21 @@
 """Tests for the Chainlist RPC enrichment module."""
 
 import json
+import tempfile
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from typing import Any, Dict, Iterator, Optional
 from unittest.mock import MagicMock, patch
 
 import pytest
 from aea_ledger_ethereum.chainlist import (
+    CACHE_TTL,
+    CHAINLIST_URL,
     ChainlistRPC,
     MAX_CHAINLIST_CANDIDATES,
     RPCNode,
+    _SharedList,
     _filter_candidates,
     _is_template_url,
     _normalize_url,
@@ -34,6 +42,54 @@ from aea_ledger_ethereum.chainlist import (
     enrich_rpc_urls,
     probe_rpc,
 )
+
+URLOPEN = "aea_ledger_ethereum.chainlist.urllib.request.urlopen"
+CHAIN_ID = 100
+RPC_URL = "https://rpc.example.com"
+RPC_LIST = [{"chainId": CHAIN_ID, "name": "Test", "rpc": [{"url": RPC_URL}]}]
+
+
+def _response(body: Any) -> MagicMock:
+    """Build a urlopen response carrying *body* as JSON."""
+    response = MagicMock()
+    response.read.return_value = json.dumps(body).encode()
+    response.__enter__.return_value = response
+    response.__exit__.return_value = False
+    return response
+
+
+class FakeNetwork:
+    """Answers urlopen for Chainlist and for JSON-RPC endpoints."""
+
+    def __init__(self, rpc_list: Any = None, **results: Any) -> None:
+        """Set the Chainlist reply (None: unreachable) and result per method."""
+        self.rpc_list = rpc_list
+        self.results: Dict[str, Any] = {
+            "eth_chainId": hex(CHAIN_ID),
+            "eth_blockNumber": "0x1A4B5C",
+            **results,
+        }
+        self.downloads = 0
+
+    def __call__(self, request: Any, timeout: Optional[float] = None) -> MagicMock:
+        """Answer one request."""
+        if request.full_url == CHAINLIST_URL:
+            self.downloads += 1
+            if self.rpc_list is None:
+                raise OSError("unreachable")
+            return _response(self.rpc_list)
+        result = self.results[json.loads(request.data)["method"]]
+        if isinstance(result, Exception):
+            raise result
+        return _response({"jsonrpc": "2.0", "id": 1, "result": result})
+
+
+@pytest.fixture(autouse=True)
+def fresh_shared_list() -> Iterator[None]:
+    """Give each test its own in-memory list."""
+    with patch("aea_ledger_ethereum.chainlist._shared_list", _SharedList()):
+        yield
+
 
 # ---------------------------------------------------------------------------
 # URL helpers
@@ -80,54 +136,37 @@ class TestIsTemplateUrl:
 class TestProbeRpc:
     """Tests for probe_rpc."""
 
-    @patch("aea_ledger_ethereum.chainlist.time.monotonic", side_effect=[1.0, 1.5])
-    @patch("aea_ledger_ethereum.chainlist.urllib.request.urlopen")
-    def test_success(self, mock_urlopen: MagicMock, _mono: MagicMock) -> None:
-        """Successful probe returns (url, latency, block)."""
-        mock_resp = MagicMock()
-        mock_resp.read.return_value = json.dumps(
-            {"jsonrpc": "2.0", "result": "0x1A4B5C", "id": 1}
-        ).encode()
-        mock_resp.__enter__ = MagicMock(return_value=mock_resp)
-        mock_resp.__exit__ = MagicMock(return_value=False)
-        mock_urlopen.return_value = mock_resp
+    @patch("aea_ledger_ethereum.chainlist.time.monotonic", side_effect=[0.5, 1.0, 1.5])
+    def test_probe_accepts_matching_chain(self, _mono: MagicMock) -> None:
+        """An RPC on the requested chain returns (url, latency, block)."""
+        with patch(URLOPEN, side_effect=FakeNetwork()):
+            assert probe_rpc(RPC_URL, CHAIN_ID) == (RPC_URL, 500.0, 0x1A4B5C)
 
-        result = probe_rpc("https://rpc.example.com")
-        assert result is not None
-        url, latency, block = result
-        assert url == "https://rpc.example.com"
-        assert latency == 500.0
-        assert block == 0x1A4B5C
+    def test_probe_rejects_other_chain(self) -> None:
+        """An RPC on another chain is left out."""
+        with patch(URLOPEN, side_effect=FakeNetwork(eth_chainId="0x1")):
+            assert probe_rpc(RPC_URL, CHAIN_ID) is None
 
-    @patch("aea_ledger_ethereum.chainlist.urllib.request.urlopen")
-    def test_timeout_returns_none(self, mock_urlopen: MagicMock) -> None:
-        """Timeout returns None."""
-        mock_urlopen.side_effect = TimeoutError("timed out")
-        assert probe_rpc("https://slow.example.com") is None
+    @pytest.mark.parametrize(
+        "chain_id", [None, "", "gnosis", CHAIN_ID, {}, TimeoutError("timed out")]
+    )
+    def test_probe_rejects_unreadable_chain_id(self, chain_id: Any) -> None:
+        """A missing, malformed or failed chain ID leaves the RPC out."""
+        with patch(URLOPEN, side_effect=FakeNetwork(eth_chainId=chain_id)):
+            assert probe_rpc(RPC_URL, CHAIN_ID) is None
 
-    @patch("aea_ledger_ethereum.chainlist.urllib.request.urlopen")
-    def test_zero_block_returns_none(self, mock_urlopen: MagicMock) -> None:
-        """Block number 0x0 returns None."""
-        mock_resp = MagicMock()
-        mock_resp.read.return_value = json.dumps(
-            {"jsonrpc": "2.0", "result": "0x0", "id": 1}
-        ).encode()
-        mock_resp.__enter__ = MagicMock(return_value=mock_resp)
-        mock_resp.__exit__ = MagicMock(return_value=False)
-        mock_urlopen.return_value = mock_resp
-        assert probe_rpc("https://rpc.example.com") is None
+    @pytest.mark.parametrize("block", [None, "0x0", TimeoutError("timed out")])
+    def test_probe_rejects_unreadable_block(self, block: Any) -> None:
+        """A missing, zero or failed block number leaves the RPC out."""
+        with patch(URLOPEN, side_effect=FakeNetwork(eth_blockNumber=block)):
+            assert probe_rpc(RPC_URL, CHAIN_ID) is None
 
-    @patch("aea_ledger_ethereum.chainlist.urllib.request.urlopen")
-    def test_null_result_returns_none(self, mock_urlopen: MagicMock) -> None:
-        """Null result returns None."""
-        mock_resp = MagicMock()
-        mock_resp.read.return_value = json.dumps(
-            {"jsonrpc": "2.0", "result": None, "id": 1}
-        ).encode()
-        mock_resp.__enter__ = MagicMock(return_value=mock_resp)
-        mock_resp.__exit__ = MagicMock(return_value=False)
-        mock_urlopen.return_value = mock_resp
-        assert probe_rpc("https://rpc.example.com") is None
+    @patch("aea_ledger_ethereum.chainlist.time.monotonic", side_effect=[0.0, 5.0])
+    def test_probe_requests_share_the_timeout(self, _mono: MagicMock) -> None:
+        """No block request is sent once the chain ID used up the timeout."""
+        with patch(URLOPEN, side_effect=FakeNetwork()) as urlopen:
+            assert probe_rpc(RPC_URL, CHAIN_ID, timeout=5.0) is None
+        assert urlopen.call_count == 1
 
 
 # ---------------------------------------------------------------------------
@@ -321,61 +360,101 @@ class TestChainlistRPC:
 
 
 class TestFetchData:
-    """Tests for fetch_data caching behavior."""
+    """Tests for the in-memory list."""
 
-    def test_uses_cache_when_valid(self, tmp_path: "pytest.TempPathFactory") -> None:
-        """Valid cache is used without network fetch."""
-        cache_file = tmp_path / "rpcs.json"
-        cache_data = [{"chainId": 100, "name": "Test", "rpc": []}]
-        cache_file.write_text(json.dumps(cache_data))
-
-        with patch("aea_ledger_ethereum.chainlist._CACHE_PATH", cache_file):
-            with patch("aea_ledger_ethereum.chainlist.urllib.request.urlopen") as m:
-                cl = ChainlistRPC()
-                cl.fetch_data()
-                m.assert_not_called()
-                assert cl._data == cache_data
-
-    def test_fetches_when_cache_expired(
-        self, tmp_path: "pytest.TempPathFactory"
+    def test_list_file_is_ignored(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Expired cache triggers a fresh network fetch."""
-        cache_file = tmp_path / "rpcs.json"
-        cache_dir = tmp_path
-        fresh_data = [{"chainId": 100, "name": "Fresh", "rpc": []}]
+        """A list file in the temp folder is neither read nor changed."""
+        monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+        list_file = tmp_path / "aea_chainlist_cache" / "rpcs.json"
+        list_file.parent.mkdir()
+        list_file.write_text('[{"chainId": 100, "rpc": []}]')
 
-        mock_resp = MagicMock()
-        mock_resp.read.return_value = json.dumps(fresh_data).encode()
-        mock_resp.__enter__ = MagicMock(return_value=mock_resp)
-        mock_resp.__exit__ = MagicMock(return_value=False)
+        with patch(URLOPEN, side_effect=FakeNetwork(RPC_LIST)):
+            assert [n.url for n in ChainlistRPC().get_rpcs(CHAIN_ID)] == [RPC_URL]
 
-        with patch("aea_ledger_ethereum.chainlist._CACHE_PATH", cache_file), patch(
-            "aea_ledger_ethereum.chainlist._CACHE_DIR", cache_dir
-        ), patch(
-            "aea_ledger_ethereum.chainlist.urllib.request.urlopen",
-            return_value=mock_resp,
-        ):
-            cl = ChainlistRPC()
-            cl.fetch_data(force_refresh=True)
-            assert cl._data == fresh_data
+        assert list_file.read_text() == '[{"chainId": 100, "rpc": []}]'
+        assert list(tmp_path.rglob("*.*")) == [list_file]
 
-    def test_falls_back_to_expired_cache(
-        self, tmp_path: "pytest.TempPathFactory"
-    ) -> None:
-        """Network failure falls back to expired cache."""
-        cache_file = tmp_path / "rpcs.json"
-        old_data = [{"chainId": 100, "name": "Old", "rpc": []}]
-        cache_file.write_text(json.dumps(old_data))
+    def test_list_reused_within_ttl(self) -> None:
+        """A second provider within 24 hours downloads nothing."""
+        network = FakeNetwork(RPC_LIST)
+        with patch(URLOPEN, side_effect=network):
+            ChainlistRPC().fetch_data()
+            assert ChainlistRPC().get_rpcs(CHAIN_ID)
+        assert network.downloads == 1
 
-        with patch("aea_ledger_ethereum.chainlist._CACHE_PATH", cache_file), patch(
-            "aea_ledger_ethereum.chainlist.CACHE_TTL", 0
-        ), patch(
-            "aea_ledger_ethereum.chainlist.urllib.request.urlopen",
-            side_effect=Exception("network error"),
-        ):
-            cl = ChainlistRPC()
-            cl.fetch_data()
-            assert cl._data == old_data
+    def test_force_refresh_downloads_again(self) -> None:
+        """A forced refresh downloads even when the list is recent."""
+        network = FakeNetwork(RPC_LIST)
+        with patch(URLOPEN, side_effect=network):
+            ChainlistRPC().fetch_data()
+            ChainlistRPC().fetch_data(force_refresh=True)
+        assert network.downloads == 2
+
+    def test_list_refreshed_after_ttl(self) -> None:
+        """A list older than 24 hours is downloaded again."""
+        network = FakeNetwork([{"chainId": CHAIN_ID, "rpc": []}])
+        with patch(URLOPEN, side_effect=network), patch(
+            "aea_ledger_ethereum.chainlist.time.time", return_value=1.0
+        ) as clock:
+            ChainlistRPC().fetch_data()
+            network.rpc_list = RPC_LIST
+            clock.return_value += CACHE_TTL
+            assert ChainlistRPC().get_rpcs(CHAIN_ID)
+        assert network.downloads == 2
+
+    @pytest.mark.parametrize("reply", [None, [], {"error": "rate limited"}])
+    def test_refresh_failure_keeps_list_in_memory(self, reply: Any) -> None:
+        """After a failed refresh the older list is used, and still probed."""
+        network = FakeNetwork(RPC_LIST)
+        with patch(URLOPEN, side_effect=network), patch(
+            "aea_ledger_ethereum.chainlist.time.time", return_value=1.0
+        ) as clock:
+            assert enrich_rpc_urls([], chain_id=CHAIN_ID) == [RPC_URL]
+            network.rpc_list = reply
+            clock.return_value += CACHE_TTL
+            assert enrich_rpc_urls([], chain_id=CHAIN_ID) == [RPC_URL]
+            network.results["eth_chainId"] = "0x1"
+            assert enrich_rpc_urls([], chain_id=CHAIN_ID) == []
+        assert network.downloads == 3
+
+    @pytest.mark.parametrize("rpc_list", [RPC_LIST, None])
+    def test_list_concurrent_access(self, rpc_list: Any) -> None:
+        """Two threads asking at once share one download and its result."""
+        network = FakeNetwork(rpc_list)
+        shared = _SharedList()
+        is_downloading = threading.Event()
+        is_second_waiting = threading.Event()
+
+        class SignallingLock:
+            """A lock that tells when a second thread starts waiting."""
+
+            def __init__(self) -> None:
+                self._lock = threading.Lock()
+
+            def __enter__(self) -> None:
+                if is_downloading.is_set():
+                    is_second_waiting.set()
+                self._lock.acquire()
+
+            def __exit__(self, *_: Any) -> None:
+                self._lock.release()
+
+        def slow_network(request: Any, timeout: Optional[float] = None) -> MagicMock:
+            is_downloading.set()
+            assert is_second_waiting.wait(timeout=10)
+            return network(request, timeout)
+
+        with patch(URLOPEN, side_effect=slow_network), patch.object(
+            shared, "_lock", SignallingLock()
+        ), ThreadPoolExecutor(max_workers=2) as pool:
+            first = pool.submit(shared.get)
+            assert is_downloading.wait(timeout=10)
+            second = pool.submit(shared.get)
+            assert first.result() == second.result() == (rpc_list or [])
+        assert network.downloads == 1
 
 
 # ---------------------------------------------------------------------------
@@ -411,6 +490,21 @@ class TestEnrichRpcUrls:
             "https://extra1.com",
             "https://extra2.com",
         ]
+
+    def test_enrich_returns_configured_when_none_pass(self) -> None:
+        """Only the configured RPCs are used when no candidate passes."""
+        network = FakeNetwork(RPC_LIST, eth_chainId="0x1")
+        with patch(URLOPEN, side_effect=network):
+            assert enrich_rpc_urls(["https://own.com"], chain_id=CHAIN_ID) == [
+                "https://own.com"
+            ]
+
+    def test_no_list_uses_configured(self) -> None:
+        """Only the configured RPCs are used when Chainlist is unreachable."""
+        with patch(URLOPEN, side_effect=FakeNetwork()):
+            assert enrich_rpc_urls(["https://own.com"], chain_id=CHAIN_ID) == [
+                "https://own.com"
+            ]
 
     @patch("aea_ledger_ethereum.chainlist.ChainlistRPC")
     def test_survives_failure(self, mock_cl_cls: MagicMock) -> None:
