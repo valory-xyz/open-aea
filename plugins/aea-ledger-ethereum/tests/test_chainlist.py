@@ -316,7 +316,7 @@ class TestFilterCandidates:
         with caplog.at_level("DEBUG"):
             result = _filter_candidates(nodes, set())
         assert result == ["https://good.com"]
-        assert "left out https://rpc.com/${API_KEY}: it needs" in caplog.text
+        assert "left out 'https://rpc.com/${API_KEY}': it needs" in caplog.text
 
     def test_deduplicates_existing(self) -> None:
         """Existing URLs are deduplicated."""
@@ -451,6 +451,12 @@ class TestChainlistRPC:
         assert "xxx: not an RPC object" in caplog.text
         assert "end" not in caplog.text
 
+    def test_rpc_without_a_url_is_left_out(self) -> None:
+        """An RPC without a URL is left out; the other RPCs of its chain are kept."""
+        rpc_list = [{"chainId": CHAIN_ID, "rpc": [{}, {"url": RPC_URL}]}]
+        with patch(URLOPEN, side_effect=FakeNetwork(rpc_list)):
+            assert enrich_rpc_urls([], chain_id=CHAIN_ID) == [RPC_URL]
+
     def test_get_rpcs_chain_not_found(self) -> None:
         """Unknown chain_id returns empty list."""
         with patch.object(ChainlistRPC, "fetch_data"):
@@ -482,6 +488,7 @@ class TestChainlistRPC:
         "entries",
         [
             [],
+            [{"chainId": CHAIN_ID}],
             [{"chainId": CHAIN_ID, "rpc": []}],
             [{"name": "x" * MAX_LOGGED_REPLY}, {"chainId": CHAIN_ID, "rpc": None}],
         ],

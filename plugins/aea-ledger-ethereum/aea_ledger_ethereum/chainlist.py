@@ -82,6 +82,13 @@ def _is_https_url(url: Any) -> bool:
         return False
 
 
+def _unusable_reason(url: Any) -> Optional[str]:
+    """Return why *url* can't be a backup RPC, or None if it can."""
+    if not _is_https_url(url):
+        return "not an HTTPS URL"
+    return "it needs an API key" if _is_template_url(url) else None
+
+
 def _run_in_daemon(task: Callable[..., T], *args: Any) -> "Future[T]":
     """Run *task* on a daemon thread, which never holds up process exit."""
     future: "Future[T]" = Future()
@@ -181,11 +188,9 @@ def _filter_candidates(
     candidates: List[str] = []
     for node in nodes:
         url = node.url
-        if not _is_https_url(url):
-            _logger.debug("ChainList: left out %r: not an HTTPS URL", url)
-            continue
-        if _is_template_url(url):
-            _logger.debug("ChainList: left out %s: it needs an API key", url)
+        reason = _unusable_reason(url)
+        if reason is not None:
+            _logger.debug("ChainList: left out %r: %s", url, reason)
             continue
         if _normalize_url(url) in existing_normalized:
             continue
@@ -255,9 +260,9 @@ def _is_chain(entry: Any) -> bool:
 
 
 def _has_usable_rpc(chain: Dict[str, Any]) -> bool:
-    """Return True if *chain* lists an HTTPS RPC that needs no API key."""
-    urls = [rpc.get("url") for rpc in chain.get("rpc", []) if isinstance(rpc, dict)]
-    return any(_is_https_url(url) and not _is_template_url(str(url)) for url in urls)
+    """Return True if *chain* lists an RPC that can be a backup RPC."""
+    rpcs = [rpc for rpc in chain.get("rpc", []) if isinstance(rpc, dict)]
+    return any(_unusable_reason(rpc.get("url")) is None for rpc in rpcs)
 
 
 def _download_list() -> List[Dict[str, Any]]:
