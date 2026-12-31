@@ -175,6 +175,16 @@ class TestProbeRpc:
         with patch(URLOPEN, side_effect=FakeNetwork(eth_chainId=chain_id)):
             assert probe_rpc(RPC_URL, CHAIN_ID) is None
 
+    def test_unreadable_reply_is_logged_up_to_a_limit(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """The log shows only the start of a long unreadable reply."""
+        network = FakeNetwork(eth_chainId="x" * MAX_LOGGED_REPLY + "end")
+        with patch(URLOPEN, side_effect=network), caplog.at_level("DEBUG"):
+            assert probe_rpc(RPC_URL, CHAIN_ID) is None
+        assert "eth_chainId replied {'jsonrpc'" in caplog.text
+        assert "end" not in caplog.text
+
     @pytest.mark.parametrize(
         ("block", "reason"),
         [
@@ -284,12 +294,6 @@ class TestFilterCandidates:
         ]
         result = _filter_candidates(nodes, set())
         assert result == ["https://good.com"]
-
-    def test_rpc_that_is_not_an_object_is_left_out(self) -> None:
-        """A malformed RPC is left out; the other RPCs of its chain are kept."""
-        rpc_list = [{"chainId": CHAIN_ID, "rpc": ["bad", {"url": RPC_URL}]}]
-        with patch(URLOPEN, side_effect=FakeNetwork(rpc_list)):
-            assert enrich_rpc_urls([], chain_id=CHAIN_ID) == [RPC_URL]
 
     @pytest.mark.parametrize("url", [5, None, "https://[bad"])
     def test_unusable_url_is_left_out(
@@ -431,6 +435,20 @@ class TestChainlistRPC:
             assert result[0].url == "https://rpc1.example.com"
             assert result[1].tracking == "yes"
 
+    def test_rpc_that_is_not_an_object_is_left_out(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """A malformed RPC is left out; the other RPCs of its chain are kept."""
+        malformed = ["bad", "x" * MAX_LOGGED_REPLY + "end"]
+        rpc_list = [{"chainId": CHAIN_ID, "rpc": [*malformed, {"url": RPC_URL}]}]
+        with patch(URLOPEN, side_effect=FakeNetwork(rpc_list)), caplog.at_level(
+            "DEBUG"
+        ):
+            assert enrich_rpc_urls([], chain_id=CHAIN_ID) == [RPC_URL]
+        assert "left out 'bad': not an RPC object" in caplog.text
+        assert "xxx: not an RPC object" in caplog.text
+        assert "end" not in caplog.text
+
     def test_get_rpcs_chain_not_found(self) -> None:
         """Unknown chain_id returns empty list."""
         with patch.object(ChainlistRPC, "fetch_data"):
@@ -458,12 +476,22 @@ class TestChainlistRPC:
         result = cl.get_validated_rpcs(100, existing_rpcs=[])
         assert result == ["https://good2.com", "https://good1.com"]
 
-    @patch.object(ChainlistRPC, "get_rpcs")
-    def test_returns_empty_on_no_rpcs(self, mock_get_rpcs: MagicMock) -> None:
-        """Returns empty when no RPCs exist for chain."""
-        mock_get_rpcs.return_value = []
-        cl = ChainlistRPC()
-        assert cl.get_validated_rpcs(100, existing_rpcs=[]) == []
+    @pytest.mark.parametrize(
+        "entries",
+        [
+            [],
+            [{"chainId": CHAIN_ID, "rpc": []}],
+            [{"name": "x" * MAX_LOGGED_REPLY}, {"chainId": CHAIN_ID, "rpc": None}],
+        ],
+    )
+    def test_chain_without_rpcs_is_named_in_a_warning(
+        self, entries: List[Any], caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """A chain that is missing, empty or left out as malformed is named."""
+        rpc_list = [*entries, {"chainId": 1, "rpc": [{"url": RPC_URL}]}]
+        with patch(URLOPEN, side_effect=FakeNetwork(rpc_list)):
+            assert ChainlistRPC().get_validated_rpcs(CHAIN_ID, existing_rpcs=[]) == []
+        assert f"no RPCs listed for chain {CHAIN_ID}" in caplog.text
 
     @patch.object(ChainlistRPC, "get_rpcs")
     @patch("aea_ledger_ethereum.chainlist.probe_rpc")
@@ -544,11 +572,11 @@ class TestFetchData:
 
     def test_list_refreshed_after_ttl(self) -> None:
         """An expired list is downloaded again."""
-        network = FakeNetwork([{"chainId": CHAIN_ID, "rpc": []}])
+        network = FakeNetwork([{"chainId": 1, "rpc": [{"url": RPC_URL}]}])
         with patch(URLOPEN, side_effect=network), patch(
             "aea_ledger_ethereum.chainlist.time.time", return_value=1.0
         ) as clock:
-            ChainlistRPC().fetch_data()
+            assert ChainlistRPC().get_rpcs(CHAIN_ID) == []
             network.rpc_list = RPC_LIST
             clock.return_value += CACHE_TTL
             assert ChainlistRPC().get_rpcs(CHAIN_ID)
@@ -566,6 +594,8 @@ class TestFetchData:
             [{"chainId": CHAIN_ID, "rpc": None}],
             [{"chainId": CHAIN_ID, "rpc": {}}],
             [{"chainId": CHAIN_ID, "rpc": [RPC_URL]}],
+            [{"chainId": CHAIN_ID, "rpc": [RPC_URL]}, {"chainId": 7, "rpc": []}],
+            [{"chainId": CHAIN_ID, "rpc": [{"uri": RPC_URL}]}],
         ],
     )
     def test_refresh_failure_keeps_list_in_memory(self, reply: Any) -> None:
@@ -596,6 +626,16 @@ class TestFetchData:
             assert _SharedList().get() == RPC_LIST
         assert f"left out 1 malformed entries: {[entry]}" in caplog.text
 
+    def test_malformed_entries_are_counted_and_quoted_up_to_a_limit(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """The warning counts every malformed entry and quotes only the start."""
+        malformed = ["x" * MAX_LOGGED_REPLY, "end"]
+        with patch(URLOPEN, side_effect=FakeNetwork([*malformed, *RPC_LIST])):
+            assert _SharedList().get() == RPC_LIST
+        assert "left out 2 malformed entries: ['xxx" in caplog.text
+        assert "end" not in caplog.text
+
     def test_chain_without_rpcs_is_kept(self, caplog: pytest.LogCaptureFixture) -> None:
         """A chain that lists no RPCs is a valid entry."""
         rpc_list = [{"chainId": 1}, {"chainId": 2, "rpc": []}, *RPC_LIST]
@@ -606,11 +646,11 @@ class TestFetchData:
     def test_unusable_list_is_quoted_in_the_warning(
         self, caplog: pytest.LogCaptureFixture
     ) -> None:
-        """The warning shows the start of a reply that has no chains."""
+        """The warning shows the start of a reply that has no usable RPCs."""
         reply = {"error": "x" * MAX_LOGGED_REPLY + "end"}
         with patch(URLOPEN, side_effect=FakeNetwork(reply)):
             assert _SharedList().get() == []
-        assert "no list of chains in {'error': 'xxx" in caplog.text
+        assert "no usable RPCs in {'error': 'xxx" in caplog.text
         assert "end" not in caplog.text
 
     def test_stalled_download_is_given_up(

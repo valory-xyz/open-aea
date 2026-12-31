@@ -244,12 +244,20 @@ def _rank_and_select(
 
 
 def _is_chain(entry: Any) -> bool:
-    """Return True if *entry* has a chain ID and lists no RPCs or a readable one."""
+    """Return True if *entry* has a chain ID, and no RPCs or one that is an object."""
     if not isinstance(entry, dict) or not isinstance(entry.get("chainId"), int):
         return False
     rpcs = entry.get("rpc", [])
     return rpcs == [] or (
         isinstance(rpcs, list) and any(isinstance(rpc, dict) for rpc in rpcs)
+    )
+
+
+def _has_https_rpc(chain: Dict[str, Any]) -> bool:
+    """Return True if *chain* lists an RPC with an HTTPS URL."""
+    return any(
+        isinstance(rpc, dict) and _is_https_url(rpc.get("url"))
+        for rpc in chain.get("rpc", [])
     )
 
 
@@ -264,8 +272,8 @@ def _download_list() -> List[Dict[str, Any]]:
     data = json.loads(body)
     entries = data if isinstance(data, list) else []
     chains = [entry for entry in entries if _is_chain(entry)]
-    if not chains:
-        raise ValueError(f"no list of chains in {str(data)[:MAX_LOGGED_REPLY]}")
+    if not any(_has_https_rpc(chain) for chain in chains):
+        raise ValueError(f"no usable RPCs in {str(data)[:MAX_LOGGED_REPLY]}")
     malformed = [entry for entry in entries if not _is_chain(entry)]
     if malformed:
         _logger.warning(
@@ -330,15 +338,22 @@ class ChainlistRPC:
             self.fetch_data()
         for entry in self._data:
             if entry.get("chainId") == chain_id:
-                return [
-                    RPCNode(
-                        url=rpc.get("url", ""),
-                        is_working=True,
-                        tracking=rpc.get("tracking"),
+                nodes: List[RPCNode] = []
+                for rpc in entry.get("rpc", []):
+                    if not isinstance(rpc, dict):
+                        _logger.debug(
+                            "ChainList: left out %s: not an RPC object",
+                            repr(rpc)[:MAX_LOGGED_REPLY],
+                        )
+                        continue
+                    nodes.append(
+                        RPCNode(
+                            url=rpc.get("url", ""),
+                            is_working=True,
+                            tracking=rpc.get("tracking"),
+                        )
                     )
-                    for rpc in entry.get("rpc", [])
-                    if isinstance(rpc, dict)
-                ]
+                return nodes
         return []
 
     def get_validated_rpcs(
@@ -363,6 +378,7 @@ class ChainlistRPC:
         """
         nodes = self.get_rpcs(chain_id)
         if not nodes:
+            _logger.warning("ChainList: no RPCs listed for chain %d", chain_id)
             return []
 
         existing_normalized = {_normalize_url(u) for u in existing_rpcs}
