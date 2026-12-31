@@ -185,6 +185,7 @@ def _filter_candidates(
             _logger.debug("ChainList: left out %r: not an HTTPS URL", url)
             continue
         if _is_template_url(url):
+            _logger.debug("ChainList: left out %s: it needs an API key", url)
             continue
         if _normalize_url(url) in existing_normalized:
             continue
@@ -253,12 +254,10 @@ def _is_chain(entry: Any) -> bool:
     )
 
 
-def _has_https_rpc(chain: Dict[str, Any]) -> bool:
-    """Return True if *chain* lists an RPC with an HTTPS URL."""
-    return any(
-        isinstance(rpc, dict) and _is_https_url(rpc.get("url"))
-        for rpc in chain.get("rpc", [])
-    )
+def _has_usable_rpc(chain: Dict[str, Any]) -> bool:
+    """Return True if *chain* lists an HTTPS RPC that needs no API key."""
+    urls = [rpc.get("url") for rpc in chain.get("rpc", []) if isinstance(rpc, dict)]
+    return any(_is_https_url(url) and not _is_template_url(url) for url in urls)
 
 
 def _download_list() -> List[Dict[str, Any]]:
@@ -272,7 +271,7 @@ def _download_list() -> List[Dict[str, Any]]:
     data = json.loads(body)
     entries = data if isinstance(data, list) else []
     chains = [entry for entry in entries if _is_chain(entry)]
-    if not any(_has_https_rpc(chain) for chain in chains):
+    if not any(_has_usable_rpc(chain) for chain in chains):
         raise ValueError(f"no usable RPCs in {str(data)[:MAX_LOGGED_REPLY]}")
     malformed = [entry for entry in entries if not _is_chain(entry)]
     if malformed:
@@ -378,12 +377,22 @@ class ChainlistRPC:
         """
         nodes = self.get_rpcs(chain_id)
         if not nodes:
-            _logger.warning("ChainList: no RPCs listed for chain %d", chain_id)
+            _logger.warning(
+                "ChainList: %s for chain %d",
+                "no RPCs listed" if self._data else "no list available",
+                chain_id,
+            )
             return []
 
         existing_normalized = {_normalize_url(u) for u in existing_rpcs}
         candidates = _filter_candidates(nodes, existing_normalized)
         if not candidates:
+            _logger.warning(
+                "ChainList: each of the %d RPCs listed for chain %d is unusable"
+                " or already configured",
+                len(nodes),
+                chain_id,
+            )
             return []
 
         results = _probe_candidates(candidates, chain_id)

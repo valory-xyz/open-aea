@@ -307,14 +307,16 @@ class TestFilterCandidates:
             assert enrich_rpc_urls([], chain_id=CHAIN_ID) == [RPC_URL]
         assert f"left out {url!r}: not an HTTPS URL" in caplog.text
 
-    def test_filters_templates(self) -> None:
+    def test_filters_templates(self, caplog: pytest.LogCaptureFixture) -> None:
         """Template URLs are filtered out."""
         nodes = [
             RPCNode(url="https://rpc.com/${API_KEY}", is_working=True),
             RPCNode(url="https://good.com", is_working=True),
         ]
-        result = _filter_candidates(nodes, set())
+        with caplog.at_level("DEBUG"):
+            result = _filter_candidates(nodes, set())
         assert result == ["https://good.com"]
+        assert "left out https://rpc.com/${API_KEY}: it needs" in caplog.text
 
     def test_deduplicates_existing(self) -> None:
         """Existing URLs are deduplicated."""
@@ -489,9 +491,32 @@ class TestChainlistRPC:
     ) -> None:
         """A chain that is missing, empty or left out as malformed is named."""
         rpc_list = [*entries, {"chainId": 1, "rpc": [{"url": RPC_URL}]}]
-        with patch(URLOPEN, side_effect=FakeNetwork(rpc_list)):
+        with patch(URLOPEN, side_effect=FakeNetwork(rpc_list)), caplog.at_level(
+            "WARNING"
+        ):
             assert ChainlistRPC().get_validated_rpcs(CHAIN_ID, existing_rpcs=[]) == []
         assert f"no RPCs listed for chain {CHAIN_ID}" in caplog.text
+
+    def test_missing_list_is_named_in_a_warning(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """Without a list, the warning doesn't say that the chain has no RPCs."""
+        with patch(URLOPEN, side_effect=FakeNetwork()), caplog.at_level("WARNING"):
+            assert ChainlistRPC().get_validated_rpcs(CHAIN_ID, existing_rpcs=[]) == []
+        assert f"no list available for chain {CHAIN_ID}" in caplog.text
+        assert "no RPCs listed" not in caplog.text
+
+    def test_chain_without_new_usable_rpcs_is_named_in_a_warning(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """A chain whose RPCs are all unusable or configured is named."""
+        urls = ["wss://rpc.example.com", "https://rpc.com/${API_KEY}", RPC_URL]
+        rpc_list = [{"chainId": CHAIN_ID, "rpc": [{"url": url} for url in urls]}]
+        with patch(URLOPEN, side_effect=FakeNetwork(rpc_list)), caplog.at_level(
+            "WARNING"
+        ):
+            assert ChainlistRPC().get_validated_rpcs(CHAIN_ID, [RPC_URL]) == []
+        assert f"each of the 3 RPCs listed for chain {CHAIN_ID} is" in caplog.text
 
     @patch.object(ChainlistRPC, "get_rpcs")
     @patch("aea_ledger_ethereum.chainlist.probe_rpc")
@@ -596,6 +621,8 @@ class TestFetchData:
             [{"chainId": CHAIN_ID, "rpc": [RPC_URL]}],
             [{"chainId": CHAIN_ID, "rpc": [RPC_URL]}, {"chainId": 7, "rpc": []}],
             [{"chainId": CHAIN_ID, "rpc": [{"uri": RPC_URL}]}],
+            [{"chainId": CHAIN_ID, "rpc": [{"url": "http://rpc.example.com"}]}],
+            [{"chainId": CHAIN_ID, "rpc": [{"url": "https://rpc.com/${API_KEY}"}]}],
         ],
     )
     def test_refresh_failure_keeps_list_in_memory(self, reply: Any) -> None:
@@ -631,7 +658,8 @@ class TestFetchData:
     ) -> None:
         """The warning counts every malformed entry and quotes only the start."""
         malformed = ["x" * MAX_LOGGED_REPLY, "end"]
-        with patch(URLOPEN, side_effect=FakeNetwork([*malformed, *RPC_LIST])):
+        network = FakeNetwork([*malformed, *RPC_LIST])
+        with patch(URLOPEN, side_effect=network), caplog.at_level("WARNING"):
             assert _SharedList().get() == RPC_LIST
         assert "left out 2 malformed entries: ['xxx" in caplog.text
         assert "end" not in caplog.text
