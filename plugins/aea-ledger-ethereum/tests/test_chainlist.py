@@ -40,7 +40,8 @@ from aea_ledger_ethereum.chainlist import (
     DOWNLOAD_RETRY_DELAY,
     DOWNLOAD_TIMEOUT,
     MAX_CHAINLIST_CANDIDATES,
-    MAX_REPLY_BYTES,
+    MAX_LOGGED_REPLY,
+    MAX_RPC_REPLY_BYTES,
     RPCNode,
     _SharedList,
     _filter_candidates,
@@ -215,15 +216,26 @@ class TestProbeRpc:
         assert (result is None) == is_left_out
         assert (f"left out {RPC_URL}: no time left" in caplog.text) == is_left_out
 
-    def test_probe_rejects_oversized_reply(self) -> None:
+    def test_probe_rejects_oversized_reply(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
         """A reply is read up to a limit, and a longer one leaves the RPC out."""
-        padding = " " * MAX_REPLY_BYTES
+        padding = " " * MAX_RPC_REPLY_BYTES
         body = io.BytesIO(f'{{"result": "{hex(CHAIN_ID)}"{padding}}}'.encode())
         response = _response(None)
         response.read.side_effect = body.read
-        with patch(URLOPEN, return_value=response):
+        with patch(URLOPEN, return_value=response), caplog.at_level("DEBUG"):
             assert probe_rpc(RPC_URL, CHAIN_ID) is None
-        assert body.tell() == MAX_REPLY_BYTES
+        assert body.tell() == MAX_RPC_REPLY_BYTES + 1
+        assert f"eth_chainId reply is over {MAX_RPC_REPLY_BYTES} bytes" in caplog.text
+
+    def test_probe_accepts_reply_at_the_size_limit(self) -> None:
+        """A reply of exactly the largest size is read."""
+        response = _response(None)
+        reply = f'{{"result": "{hex(CHAIN_ID)}"}}'.encode()
+        response.read.side_effect = lambda _: reply.ljust(MAX_RPC_REPLY_BYTES)
+        with patch(URLOPEN, return_value=response):
+            assert probe_rpc(RPC_URL, CHAIN_ID) is not None
 
 
 # ---------------------------------------------------------------------------
@@ -272,6 +284,12 @@ class TestFilterCandidates:
         ]
         result = _filter_candidates(nodes, set())
         assert result == ["https://good.com"]
+
+    def test_rpc_that_is_not_an_object_is_left_out(self) -> None:
+        """A malformed RPC is left out; the other RPCs of its chain are kept."""
+        rpc_list = [{"chainId": CHAIN_ID, "rpc": ["bad", {"url": RPC_URL}]}]
+        with patch(URLOPEN, side_effect=FakeNetwork(rpc_list)):
+            assert enrich_rpc_urls([], chain_id=CHAIN_ID) == [RPC_URL]
 
     @pytest.mark.parametrize("url", [5, None, "https://[bad"])
     def test_unusable_url_is_left_out(
@@ -574,25 +592,26 @@ class TestFetchData:
         self, entry: Any, caplog: pytest.LogCaptureFixture
     ) -> None:
         """A malformed entry is left out; the other chains are kept."""
-        with patch(
-            URLOPEN, side_effect=FakeNetwork([entry, *RPC_LIST])
-        ), caplog.at_level("INFO"):
+        with patch(URLOPEN, side_effect=FakeNetwork([entry, *RPC_LIST])):
             assert _SharedList().get() == RPC_LIST
-        assert "left out 1 malformed entries" in caplog.text
+        assert f"left out 1 malformed entries: {[entry]}" in caplog.text
 
-    def test_chain_without_rpcs_is_kept(self) -> None:
+    def test_chain_without_rpcs_is_kept(self, caplog: pytest.LogCaptureFixture) -> None:
         """A chain that lists no RPCs is a valid entry."""
-        rpc_list = [{"chainId": 1}, *RPC_LIST]
+        rpc_list = [{"chainId": 1}, {"chainId": 2, "rpc": []}, *RPC_LIST]
         with patch(URLOPEN, side_effect=FakeNetwork(rpc_list)):
             assert _SharedList().get() == rpc_list
+        assert "malformed" not in caplog.text
 
     def test_unusable_list_is_quoted_in_the_warning(
         self, caplog: pytest.LogCaptureFixture
     ) -> None:
         """The warning shows the start of a reply that has no chains."""
-        with patch(URLOPEN, side_effect=FakeNetwork({"error": "rate limited"})):
+        reply = {"error": "x" * MAX_LOGGED_REPLY + "end"}
+        with patch(URLOPEN, side_effect=FakeNetwork(reply)):
             assert _SharedList().get() == []
-        assert "no list of chains in {'error': 'rate limited'}" in caplog.text
+        assert "no list of chains in {'error': 'xxx" in caplog.text
+        assert "end" not in caplog.text
 
     def test_stalled_download_is_given_up(
         self, caplog: pytest.LogCaptureFixture

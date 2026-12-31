@@ -55,7 +55,7 @@ DOWNLOAD_RETRY_DELAY = 300  # seconds between attempts after a failed download
 MAX_CHAINLIST_CANDIDATES = 15
 PROBE_TIMEOUT = 5.0  # seconds per probe
 PROBE_ALL_TIMEOUT = 15.0  # seconds for all probes together
-MAX_REPLY_BYTES = 65536  # read at most this much of an RPC reply
+MAX_RPC_REPLY_BYTES = 65536
 MAX_LOGGED_REPLY = 200  # characters of an unusable reply to log
 MAX_BLOCK_LAG = 10  # blocks behind median → stale
 MAX_RPCS = 20  # don't enrich beyond this
@@ -107,7 +107,10 @@ def _call_rpc(url: str, method: str, timeout: float) -> int:
         headers={"Content-Type": "application/json"},
     )
     with urllib.request.urlopen(req, timeout=timeout) as resp:  # nosec B310
-        reply = json.loads(resp.read(MAX_REPLY_BYTES))
+        body = resp.read(MAX_RPC_REPLY_BYTES + 1)
+    if len(body) > MAX_RPC_REPLY_BYTES:
+        raise ValueError(f"{method} reply is over {MAX_RPC_REPLY_BYTES} bytes")
+    reply = json.loads(body)
     result = str(reply.get("result"))
     if not re.fullmatch("0x[0-9a-fA-F]+", result):
         raise ValueError(f"{method} replied {str(reply)[:MAX_LOGGED_REPLY]}")
@@ -241,11 +244,13 @@ def _rank_and_select(
 
 
 def _is_chain(entry: Any) -> bool:
-    """Return True if *entry* has an integer chain ID and any RPCs are objects."""
+    """Return True if *entry* has a chain ID and lists no RPCs or a readable one."""
     if not isinstance(entry, dict) or not isinstance(entry.get("chainId"), int):
         return False
     rpcs = entry.get("rpc", [])
-    return isinstance(rpcs, list) and all(isinstance(rpc, dict) for rpc in rpcs)
+    return rpcs == [] or (
+        isinstance(rpcs, list) and any(isinstance(rpc, dict) for rpc in rpcs)
+    )
 
 
 def _download_list() -> List[Dict[str, Any]]:
@@ -261,9 +266,12 @@ def _download_list() -> List[Dict[str, Any]]:
     chains = [entry for entry in entries if _is_chain(entry)]
     if not chains:
         raise ValueError(f"no list of chains in {str(data)[:MAX_LOGGED_REPLY]}")
-    if len(chains) < len(entries):
-        _logger.info(
-            "ChainList: left out %d malformed entries", len(entries) - len(chains)
+    malformed = [entry for entry in entries if not _is_chain(entry)]
+    if malformed:
+        _logger.warning(
+            "ChainList: left out %d malformed entries: %s",
+            len(malformed),
+            str(malformed)[:MAX_LOGGED_REPLY],
         )
     return chains
 
@@ -329,6 +337,7 @@ class ChainlistRPC:
                         tracking=rpc.get("tracking"),
                     )
                     for rpc in entry.get("rpc", [])
+                    if isinstance(rpc, dict)
                 ]
         return []
 
