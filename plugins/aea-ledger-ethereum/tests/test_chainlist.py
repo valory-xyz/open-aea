@@ -659,10 +659,16 @@ class TestFetchData:
         assert ("the list is over 1000 bytes" in caplog.text) == (expected == [])
 
     def test_a_list_of_3_mb_is_used(self) -> None:
-        """The limit leaves room for a list larger than the current one."""
+        """A list of this size is within the default limit."""
         body = io.BytesIO(json.dumps(RPC_LIST).encode().ljust(3 * 2**20))
         with patch(URLOPEN, return_value=_streamed_response(body)):
             assert _SharedList().get() == RPC_LIST
+
+    def test_a_list_over_8_mb_is_not_used(self) -> None:
+        """A list of this size is over the default limit."""
+        body = io.BytesIO(json.dumps(RPC_LIST).encode().ljust(8 * 2**20 + 1))
+        with patch(URLOPEN, return_value=_streamed_response(body)):
+            assert _SharedList().get() == []
 
     @pytest.mark.parametrize("is_gzip", [False, True])
     def test_reading_stops_at_the_limit(self, is_gzip: bool) -> None:
