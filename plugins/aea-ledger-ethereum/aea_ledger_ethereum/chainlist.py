@@ -29,6 +29,7 @@ memory, one copy per process.
 # Chainlist is optional: a failed download or probe must never reach the caller.
 # pylint: disable=broad-exception-caught
 
+import gzip
 import json
 import logging
 import re
@@ -94,9 +95,10 @@ def _call_rpc(url: str, method: str, timeout: float) -> int:
         headers={"Content-Type": "application/json"},
     )
     with urllib.request.urlopen(req, timeout=timeout) as resp:  # nosec B310
-        result = json.loads(resp.read())["result"]
+        reply = json.loads(resp.read())
+    result = str(reply.get("result"))
     if not re.fullmatch("0x[0-9a-fA-F]+", result):
-        raise ValueError(f"{method} returned a malformed quantity")
+        raise ValueError(f"{method} replied {str(reply)[:200]}")
     return int(result, 16)
 
 
@@ -225,16 +227,24 @@ def _rank_and_select(
 # -- In-memory list ------------------------------------------------------------
 
 
+def _is_chain(entry: Any) -> bool:
+    """Return True if *entry* has the fields that are read from it."""
+    if not isinstance(entry, dict) or not isinstance(entry.get("chainId"), int):
+        return False
+    rpcs = entry.get("rpc", [])
+    return isinstance(rpcs, list) and all(isinstance(rpc, dict) for rpc in rpcs)
+
+
 def _download_list() -> List[Dict[str, Any]]:
     """Download the list of chains and check its shape."""
-    req = urllib.request.Request(CHAINLIST_URL)
+    # Compressed, the list is about a sixth of its size, so slow links finish in time.
+    req = urllib.request.Request(CHAINLIST_URL, headers={"Accept-Encoding": "gzip"})
     with urllib.request.urlopen(req, timeout=DOWNLOAD_TIMEOUT) as resp:  # nosec B310
-        data = json.loads(resp.read())
-    if (
-        not isinstance(data, list)
-        or not data
-        or not all(isinstance(entry, dict) for entry in data)
-    ):
+        body = resp.read()
+        if resp.headers.get("Content-Encoding") == "gzip":
+            body = gzip.decompress(body)
+    data = json.loads(body)
+    if not isinstance(data, list) or not data or not all(map(_is_chain, data)):
         raise ValueError("the reply is not a list of chains")
     return data
 

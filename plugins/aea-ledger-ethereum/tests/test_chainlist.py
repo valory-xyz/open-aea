@@ -19,6 +19,7 @@
 
 """Tests for the Chainlist RPC enrichment module."""
 
+import gzip
 import importlib.util
 import json
 import sys
@@ -161,9 +162,16 @@ class TestProbeRpc:
         with patch(URLOPEN, side_effect=FakeNetwork(eth_chainId=chain_id)):
             assert probe_rpc(RPC_URL, CHAIN_ID) is None
 
-    @pytest.mark.parametrize("block", [None, "0x0", TimeoutError("timed out")])
+    @pytest.mark.parametrize(
+        ("block", "reason"),
+        [
+            (None, "eth_blockNumber replied {'jsonrpc': '2.0', 'id': 1"),
+            ("0x0", "its latest block is 0"),
+            (TimeoutError(), "TimeoutError()"),
+        ],
+    )
     def test_probe_rejects_unreadable_block(
-        self, block: Any, caplog: pytest.LogCaptureFixture
+        self, block: Any, reason: str, caplog: pytest.LogCaptureFixture
     ) -> None:
         """A missing, zero or failed block number leaves the RPC out."""
         with patch(
@@ -171,6 +179,7 @@ class TestProbeRpc:
         ), caplog.at_level("DEBUG"):
             assert probe_rpc(RPC_URL, CHAIN_ID) is None
         assert f"left out {RPC_URL}: " in caplog.text
+        assert reason in caplog.text
 
     @pytest.mark.parametrize(
         ("clock", "timeouts"),
@@ -463,6 +472,16 @@ class TestFetchData:
         assert network.downloads == 1
         assert urlopen.call_args.kwargs["timeout"] == DOWNLOAD_TIMEOUT
 
+    def test_compressed_list_is_read(self) -> None:
+        """The list is requested compressed, and read when it comes so."""
+        response = _response(None)
+        response.headers = {"Content-Encoding": "gzip"}
+        response.read.return_value = gzip.compress(json.dumps(RPC_LIST).encode())
+        with patch(URLOPEN, return_value=response) as urlopen:
+            assert [node.url for node in ChainlistRPC().get_rpcs(CHAIN_ID)] == [RPC_URL]
+        request = urlopen.call_args.args[0]
+        assert request.get_header("Accept-encoding") == "gzip"
+
     def test_force_refresh_downloads_again(self) -> None:
         """A forced refresh downloads even when the list is recent."""
         network = FakeNetwork(RPC_LIST)
@@ -485,7 +504,16 @@ class TestFetchData:
 
     @pytest.mark.parametrize(
         "reply",
-        [None, [], {"error": "rate limited"}, ["rate limited"], ["bad", *RPC_LIST]],
+        [
+            None,
+            [],
+            {"error": "rate limited"},
+            ["rate limited"],
+            ["bad", *RPC_LIST],
+            [{"error": "rate limited"}],
+            [{"chainId": CHAIN_ID, "rpc": None}],
+            [{"chainId": CHAIN_ID, "rpc": [RPC_URL]}],
+        ],
     )
     def test_refresh_failure_keeps_list_in_memory(self, reply: Any) -> None:
         """After a failed refresh the older list is used, and still probed."""
@@ -507,13 +535,15 @@ class TestFetchData:
     def test_stalled_download_is_given_up(
         self, caplog: pytest.LogCaptureFixture
     ) -> None:
-        """A download that never ends is given up, and retried later."""
+        """A download that never ends is given up, and not retried at once."""
         is_released = threading.Event()
+        is_download_over = threading.Event()
         is_daemon: List[bool] = []
 
         def stalled_network(request: Any, timeout: Optional[float] = None) -> MagicMock:
             is_daemon.append(threading.current_thread().daemon)
             is_released.wait(timeout=10)
+            is_download_over.set()
             return _response(RPC_LIST)
 
         shared = _SharedList()
@@ -523,7 +553,7 @@ class TestFetchData:
             try:
                 assert shared.get() == []
                 assert shared.get() == []
-                assert not is_released.is_set()
+                assert not is_download_over.is_set()
             finally:
                 is_released.set()
 
