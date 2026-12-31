@@ -52,6 +52,7 @@ CHAINLIST_URL = "https://chainlist.org/rpcs.json"
 CACHE_TTL = 86400  # 24 hours
 DOWNLOAD_TIMEOUT = 10.0  # seconds for the whole download
 DOWNLOAD_RETRY_DELAY = 300  # seconds between attempts after a failed download
+MAX_CHAINLIST_BYTES = 32 * 1024 * 1024  # unpacked; many times the size of the list
 MAX_CHAINLIST_CANDIDATES = 15
 PROBE_TIMEOUT = 5.0  # seconds per probe
 PROBE_ALL_TIMEOUT = 15.0  # seconds for all probes together
@@ -99,7 +100,10 @@ def _run_in_daemon(task: Callable[..., T], *args: Any) -> "Future[T]":
         except Exception as exc:  # noqa: BLE001
             future.set_exception(exc)
 
-    threading.Thread(target=run, daemon=True).start()
+    try:
+        threading.Thread(target=run, daemon=True).start()
+    except Exception as exc:  # noqa: BLE001
+        future.set_exception(exc)
     return future
 
 
@@ -211,6 +215,10 @@ def _probe_candidates(
         if future not in done:
             _logger.debug("ChainList: left out %s: its probe did not finish", url)
             continue
+        error = future.exception()
+        if error is not None:
+            _logger.debug("ChainList: left out %s: %r", url, error)
+            continue
         result = future.result()
         if result is not None:
             results.append(result)
@@ -227,11 +235,17 @@ def _rank_and_select(
     blocks = sorted(r[2] for r in results)
     median_block = blocks[len(blocks) // 2]
 
-    valid = [
-        (url, latency)
-        for url, latency, block in results
-        if median_block - block <= MAX_BLOCK_LAG
-    ]
+    valid: List[Tuple[str, float]] = []
+    for url, latency, block in results:
+        if median_block - block > MAX_BLOCK_LAG:
+            _logger.debug(
+                "ChainList: left out %s: its block %d is behind the median %d",
+                url,
+                block,
+                median_block,
+            )
+            continue
+        valid.append((url, latency))
     valid.sort(key=lambda x: x[1])
 
     selected = [url for url, _ in valid[:max_results]]
@@ -270,9 +284,11 @@ def _download_list() -> List[Dict[str, Any]]:
     # Compressed, so that slow links finish within DOWNLOAD_TIMEOUT.
     req = urllib.request.Request(CHAINLIST_URL, headers={"Accept-Encoding": "gzip"})
     with urllib.request.urlopen(req, timeout=DOWNLOAD_TIMEOUT) as resp:  # nosec B310
-        body = resp.read()
-        if resp.headers.get("Content-Encoding") == "gzip":
-            body = gzip.decompress(body)
+        is_gzip = resp.headers.get("Content-Encoding") == "gzip"
+        reader = gzip.GzipFile(fileobj=resp) if is_gzip else resp
+        body = reader.read(MAX_CHAINLIST_BYTES + 1)
+    if len(body) > MAX_CHAINLIST_BYTES:
+        raise ValueError(f"the list is over {MAX_CHAINLIST_BYTES} bytes")
     data = json.loads(body)
     entries = data if isinstance(data, list) else []
     chains = [entry for entry in entries if _is_chain(entry)]
@@ -295,12 +311,12 @@ class _SharedList:
         """Initialise with nothing downloaded."""
         self._lock = threading.Lock()
         self._data: List[Dict[str, Any]] = []
-        self._refresh_at = 0.0
+        self._refresh_at = float("-inf")
 
     def get(self, force_refresh: bool = False) -> List[Dict[str, Any]]:
         """Return the list, downloading it when due or forced."""
         with self._lock:
-            if force_refresh or time.time() >= self._refresh_at:
+            if force_refresh or time.monotonic() >= self._refresh_at:
                 self._refresh()
             return self._data
 
@@ -309,9 +325,9 @@ class _SharedList:
         try:
             # The socket timeout is per read; this one bounds the whole download.
             self._data = _run_in_daemon(_download_list).result(timeout=DOWNLOAD_TIMEOUT)
-            self._refresh_at = time.time() + CACHE_TTL
+            self._refresh_at = time.monotonic() + CACHE_TTL
         except Exception as exc:  # noqa: BLE001
-            self._refresh_at = time.time() + DOWNLOAD_RETRY_DELAY
+            self._refresh_at = time.monotonic() + DOWNLOAD_RETRY_DELAY
             _logger.warning(
                 "Chainlist download failed, %s: %r",
                 "keeping the older list" if self._data else "no backup RPCs",

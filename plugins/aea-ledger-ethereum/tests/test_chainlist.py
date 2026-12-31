@@ -23,6 +23,7 @@ import gzip
 import importlib.util
 import io
 import json
+import os
 import sys
 import tempfile
 import threading
@@ -39,6 +40,7 @@ from aea_ledger_ethereum.chainlist import (
     ChainlistRPC,
     DOWNLOAD_RETRY_DELAY,
     DOWNLOAD_TIMEOUT,
+    MAX_BLOCK_LAG,
     MAX_CHAINLIST_CANDIDATES,
     MAX_LOGGED_REPLY,
     MAX_RPC_REPLY_BYTES,
@@ -151,10 +153,13 @@ class TestProbeRpc:
         with patch(URLOPEN, side_effect=FakeNetwork()):
             assert probe_rpc(RPC_URL, CHAIN_ID) == (RPC_URL, 500.0, 0x1A4B5C)
 
-    def test_probe_rejects_other_chain(self) -> None:
+    def test_probe_rejects_other_chain(self, caplog: pytest.LogCaptureFixture) -> None:
         """An RPC on another chain is left out."""
-        with patch(URLOPEN, side_effect=FakeNetwork(eth_chainId="0x1")):
+        with patch(
+            URLOPEN, side_effect=FakeNetwork(eth_chainId="0x1")
+        ), caplog.at_level("DEBUG"):
             assert probe_rpc(RPC_URL, CHAIN_ID) is None
+        assert f"{RPC_URL}: it serves chain 1, not {CHAIN_ID}" in caplog.text
 
     @pytest.mark.parametrize(
         "chain_id",
@@ -375,6 +380,22 @@ class TestProbeCandidates:
         assert is_daemon == [True, True]
         assert f"left out {stuck_url}: its probe did not finish" in caplog.text
 
+    def test_probe_that_cannot_start_keeps_other_results(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """An RPC whose thread can't be started is left out; the others are kept."""
+        unstarted_url = "https://unstarted.example"
+        start = threading.Thread.start
+        starts = iter([start, MagicMock(side_effect=RuntimeError("no new thread"))])
+
+        with patch.object(
+            threading.Thread, "start", lambda thread: next(starts)(thread)
+        ), patch(URLOPEN, side_effect=FakeNetwork()), caplog.at_level("DEBUG"):
+            results = chainlist._probe_candidates([RPC_URL, unstarted_url], CHAIN_ID)
+
+        assert [url for url, _, _ in results] == [RPC_URL]
+        assert f"left out {unstarted_url}: RuntimeError('no new" in caplog.text
+
 
 # ---------------------------------------------------------------------------
 # _rank_and_select
@@ -394,15 +415,23 @@ class TestRankAndSelect:
         selected = _rank_and_select(results, [], chain_id=100, max_results=3)
         assert selected == ["https://fast.com", "https://med.com", "https://slow.com"]
 
-    def test_filters_stale(self) -> None:
+    def test_filters_stale(self, caplog: pytest.LogCaptureFixture) -> None:
         """Stale RPCs lagging behind median block are filtered out."""
+        stale_block = 1000 - MAX_BLOCK_LAG - 1
         results = [
             ("https://fresh.com", 50.0, 1000),
-            ("https://stale.com", 30.0, 900),  # 100 blocks behind
-            ("https://ok.com", 60.0, 999),
+            ("https://stale.com", 30.0, stale_block),
+            ("https://ok.com", 60.0, stale_block + 1),
+            ("https://new.com", 70.0, 1001),
+            ("https://newer.com", 80.0, 1002),
         ]
-        selected = _rank_and_select(results, [], chain_id=100, max_results=5)
+        with caplog.at_level("DEBUG"):
+            selected = _rank_and_select(results, [], chain_id=100, max_results=2)
         assert selected == ["https://fresh.com", "https://ok.com"]
+        assert [r.getMessage() for r in caplog.records if r.levelname == "DEBUG"] == [
+            f"ChainList: left out https://stale.com: its block {stale_block}"
+            " is behind the median 1000"
+        ]
 
     def test_respects_max_results(self) -> None:
         """Output is capped at max_results."""
@@ -588,11 +617,46 @@ class TestFetchData:
         """The list is requested compressed, and read when it comes so."""
         response = _response(None)
         response.headers = {"Content-Encoding": "gzip"}
-        response.read.return_value = gzip.compress(json.dumps(RPC_LIST).encode())
+        body = io.BytesIO(gzip.compress(json.dumps(RPC_LIST).encode()))
+        response.read.side_effect = body.read
         with patch(URLOPEN, return_value=response) as urlopen:
             assert [node.url for node in ChainlistRPC().get_rpcs(CHAIN_ID)] == [RPC_URL]
         request = urlopen.call_args.args[0]
         assert request.get_header("Accept-encoding") == "gzip"
+
+    @pytest.mark.parametrize("is_gzip", [False, True])
+    @pytest.mark.parametrize("extra", [0, 1])
+    def test_list_is_read_up_to_a_limit(
+        self, is_gzip: bool, extra: int, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """A longer list, also once unpacked, isn't read to its end or used."""
+        limit = 1000
+        data = json.dumps(RPC_LIST).encode().ljust(limit + extra)
+        body = io.BytesIO(
+            gzip.compress(data) if is_gzip else data + b" " * limit * extra
+        )
+        response = _response(None)
+        response.headers = {"Content-Encoding": "gzip"} if is_gzip else {}
+        response.read.side_effect = body.read
+        with patch("aea_ledger_ethereum.chainlist.MAX_CHAINLIST_BYTES", limit), patch(
+            URLOPEN, return_value=response
+        ):
+            assert _SharedList().get() == ([] if extra else RPC_LIST)
+        assert ("the list is over 1000 bytes" in caplog.text) == bool(extra)
+        if not is_gzip:
+            assert body.tell() == limit + extra
+
+    def test_unpacking_stops_at_the_limit(self) -> None:
+        """The rest of a compressed reply that is too long isn't even received."""
+        body = io.BytesIO(gzip.compress(os.urandom(2**20)))
+        response = _response(None)
+        response.headers = {"Content-Encoding": "gzip"}
+        response.read.side_effect = body.read
+        with patch("aea_ledger_ethereum.chainlist.MAX_CHAINLIST_BYTES", 1000), patch(
+            URLOPEN, return_value=response
+        ):
+            assert _SharedList().get() == []
+        assert body.tell() < len(body.getvalue()) / 2
 
     def test_force_refresh_downloads_again(self) -> None:
         """A forced refresh downloads even when the list is recent."""
@@ -606,11 +670,14 @@ class TestFetchData:
         """An expired list is downloaded again."""
         network = FakeNetwork([{"chainId": 1, "rpc": [{"url": RPC_URL}]}])
         with patch(URLOPEN, side_effect=network), patch(
-            "aea_ledger_ethereum.chainlist.time.time", return_value=1.0
+            "aea_ledger_ethereum.chainlist.time.monotonic", return_value=1.0
         ) as clock:
             assert ChainlistRPC().get_rpcs(CHAIN_ID) == []
             network.rpc_list = RPC_LIST
-            clock.return_value += CACHE_TTL
+            clock.return_value += CACHE_TTL - 1
+            assert ChainlistRPC().get_rpcs(CHAIN_ID) == []
+            assert network.downloads == 1
+            clock.return_value += 1
             assert ChainlistRPC().get_rpcs(CHAIN_ID)
         assert network.downloads == 2
 
@@ -632,11 +699,13 @@ class TestFetchData:
             [{"chainId": CHAIN_ID, "rpc": [{"url": "https://rpc.com/${API_KEY}"}]}],
         ],
     )
-    def test_refresh_failure_keeps_list_in_memory(self, reply: Any) -> None:
+    def test_refresh_failure_keeps_list_in_memory(
+        self, reply: Any, caplog: pytest.LogCaptureFixture
+    ) -> None:
         """After a failed refresh the older list is used, and still probed."""
         network = FakeNetwork(RPC_LIST)
         with patch(URLOPEN, side_effect=network), patch(
-            "aea_ledger_ethereum.chainlist.time.time", return_value=1.0
+            "aea_ledger_ethereum.chainlist.time.monotonic", return_value=1.0
         ) as clock:
             assert enrich_rpc_urls([], chain_id=CHAIN_ID) == [RPC_URL]
             network.rpc_list = reply
@@ -644,8 +713,11 @@ class TestFetchData:
             assert enrich_rpc_urls([], chain_id=CHAIN_ID) == [RPC_URL]
             network.results["eth_chainId"] = "0x1"
             assert enrich_rpc_urls([], chain_id=CHAIN_ID) == []
+            assert "download failed, keeping the older list: " in caplog.text
+            clock.return_value += DOWNLOAD_RETRY_DELAY - 1
+            ChainlistRPC().fetch_data()
             assert network.downloads == 2
-            clock.return_value += DOWNLOAD_RETRY_DELAY
+            clock.return_value += 1
             ChainlistRPC().fetch_data()
             assert network.downloads == 3
 
@@ -659,6 +731,24 @@ class TestFetchData:
         with patch(URLOPEN, side_effect=FakeNetwork([entry, *RPC_LIST])):
             assert _SharedList().get() == RPC_LIST
         assert f"left out 1 malformed entries: {[entry]}" in caplog.text
+
+    def test_wall_clock_does_not_time_the_download(self) -> None:
+        """Correcting the system clock neither delays nor repeats a download."""
+        network = FakeNetwork(RPC_LIST)
+        shared = _SharedList()
+        with patch(URLOPEN, side_effect=network), patch(
+            "aea_ledger_ethereum.chainlist.time.monotonic", return_value=-5.0
+        ) as clock, patch(
+            "aea_ledger_ethereum.chainlist.time.time", return_value=1e9
+        ) as wall_clock:
+            shared.get()
+            wall_clock.return_value += 2 * CACHE_TTL
+            shared.get()
+            assert network.downloads == 1
+            wall_clock.return_value = 0.0
+            clock.return_value += CACHE_TTL
+            shared.get()
+            assert network.downloads == 2
 
     def test_malformed_entries_are_counted_and_quoted_up_to_a_limit(
         self, caplog: pytest.LogCaptureFixture
