@@ -257,7 +257,7 @@ def _is_chain(entry: Any) -> bool:
 def _has_usable_rpc(chain: Dict[str, Any]) -> bool:
     """Return True if *chain* lists an HTTPS RPC that needs no API key."""
     urls = [rpc.get("url") for rpc in chain.get("rpc", []) if isinstance(rpc, dict)]
-    return any(_is_https_url(url) and not _is_template_url(url) for url in urls)
+    return any(_is_https_url(url) and not _is_template_url(str(url)) for url in urls)
 
 
 def _download_list() -> List[Dict[str, Any]]:
