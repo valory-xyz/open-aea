@@ -19,19 +19,23 @@
 
 """Tests for the Chainlist RPC enrichment module."""
 
+import importlib.util
 import json
+import sys
 import tempfile
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Any, Dict, Iterator, Optional
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 from unittest.mock import MagicMock, patch
 
 import pytest
+from aea_ledger_ethereum import chainlist
 from aea_ledger_ethereum.chainlist import (
     CACHE_TTL,
     CHAINLIST_URL,
     ChainlistRPC,
+    DOWNLOAD_RETRY_DELAY,
     MAX_CHAINLIST_CANDIDATES,
     RPCNode,
     _SharedList,
@@ -161,12 +165,20 @@ class TestProbeRpc:
         with patch(URLOPEN, side_effect=FakeNetwork(eth_blockNumber=block)):
             assert probe_rpc(RPC_URL, CHAIN_ID) is None
 
-    @patch("aea_ledger_ethereum.chainlist.time.monotonic", side_effect=[0.0, 5.0])
-    def test_probe_requests_share_the_timeout(self, _mono: MagicMock) -> None:
-        """No block request is sent once the chain ID used up the timeout."""
-        with patch(URLOPEN, side_effect=FakeNetwork()) as urlopen:
-            assert probe_rpc(RPC_URL, CHAIN_ID, timeout=5.0) is None
-        assert urlopen.call_count == 1
+    @pytest.mark.parametrize(
+        ("clock", "timeouts"),
+        [([0.0, 2.0, 2.5], [5.0, 3.0]), ([0.0, 5.0], [5.0])],
+    )
+    def test_probe_requests_share_the_timeout(
+        self, clock: List[float], timeouts: List[float]
+    ) -> None:
+        """The block request gets what the chain ID request left, if anything."""
+        with patch(
+            "aea_ledger_ethereum.chainlist.time.monotonic", side_effect=clock
+        ), patch(URLOPEN, side_effect=FakeNetwork()) as urlopen:
+            result = probe_rpc(RPC_URL, CHAIN_ID, timeout=5.0)
+        assert [call.kwargs["timeout"] for call in urlopen.call_args_list] == timeouts
+        assert (result is not None) == (len(timeouts) == 2)
 
 
 # ---------------------------------------------------------------------------
@@ -371,14 +383,23 @@ class TestFetchData:
         list_file.parent.mkdir()
         list_file.write_text('[{"chainId": 100, "rpc": []}]')
 
+        # A fresh copy, so that a path resolved at import also sees `tmp_path`.
+        spec = importlib.util.spec_from_file_location("chainlist", chainlist.__file__)
+        assert spec is not None and spec.loader is not None
+        module = importlib.util.module_from_spec(spec)
+        monkeypatch.setitem(sys.modules, "chainlist", module)
+        spec.loader.exec_module(module)
+
         with patch(URLOPEN, side_effect=FakeNetwork(RPC_LIST)):
-            assert [n.url for n in ChainlistRPC().get_rpcs(CHAIN_ID)] == [RPC_URL]
+            nodes = module.ChainlistRPC().get_rpcs(CHAIN_ID)
+
+        assert [node.url for node in nodes] == [RPC_URL]
 
         assert list_file.read_text() == '[{"chainId": 100, "rpc": []}]'
         assert list(tmp_path.rglob("*.*")) == [list_file]
 
     def test_list_reused_within_ttl(self) -> None:
-        """A second provider within 24 hours downloads nothing."""
+        """A second provider reuses a list that has not expired."""
         network = FakeNetwork(RPC_LIST)
         with patch(URLOPEN, side_effect=network):
             ChainlistRPC().fetch_data()
@@ -394,7 +415,7 @@ class TestFetchData:
         assert network.downloads == 2
 
     def test_list_refreshed_after_ttl(self) -> None:
-        """A list older than 24 hours is downloaded again."""
+        """An expired list is downloaded again."""
         network = FakeNetwork([{"chainId": CHAIN_ID, "rpc": []}])
         with patch(URLOPEN, side_effect=network), patch(
             "aea_ledger_ethereum.chainlist.time.time", return_value=1.0
@@ -418,7 +439,35 @@ class TestFetchData:
             assert enrich_rpc_urls([], chain_id=CHAIN_ID) == [RPC_URL]
             network.results["eth_chainId"] = "0x1"
             assert enrich_rpc_urls([], chain_id=CHAIN_ID) == []
-        assert network.downloads == 3
+            assert network.downloads == 2
+            clock.return_value += DOWNLOAD_RETRY_DELAY
+            ChainlistRPC().fetch_data()
+            assert network.downloads == 3
+
+    def test_stuck_probe_keeps_other_results(self) -> None:
+        """A probe that hangs is left out; the RPCs that passed are kept."""
+        stuck_url = "https://stuck.example"
+        is_finished = threading.Event()
+
+        def probe(url: str, chain_id: int) -> Tuple[str, float, int]:
+            if url == stuck_url:
+                is_finished.wait(timeout=10)
+            return (url, 1.0, 100)
+
+        with patch("aea_ledger_ethereum.chainlist.PROBE_ALL_TIMEOUT", 0.2), patch(
+            "aea_ledger_ethereum.chainlist.probe_rpc", side_effect=probe
+        ):
+            results = chainlist._probe_candidates([stuck_url, RPC_URL], CHAIN_ID)
+        is_finished.set()
+
+        assert [url for url, _, _ in results] == [RPC_URL]
+
+    def test_stalled_download_does_not_block_others(self) -> None:
+        """A caller stops waiting for a stalled download and goes on."""
+        shared = _SharedList()
+        with patch("aea_ledger_ethereum.chainlist.DOWNLOAD_TIMEOUT", 0.01):
+            with shared._lock:
+                assert shared.get() == []
 
     @pytest.mark.parametrize("rpc_list", [RPC_LIST, None])
     def test_list_concurrent_access(self, rpc_list: Any) -> None:
@@ -433,14 +482,12 @@ class TestFetchData:
 
             def __init__(self) -> None:
                 self._lock = threading.Lock()
+                self.release = self._lock.release
 
-            def __enter__(self) -> None:
+            def acquire(self, timeout: float) -> bool:
                 if is_downloading.is_set():
                     is_second_waiting.set()
-                self._lock.acquire()
-
-            def __exit__(self, *_: Any) -> None:
-                self._lock.release()
+                return self._lock.acquire(timeout=timeout)
 
         def slow_network(request: Any, timeout: Optional[float] = None) -> MagicMock:
             is_downloading.set()

@@ -16,11 +16,29 @@ memory, one copy per process.
 
 24 hours
 
+<a id="plugins.aea-ledger-ethereum.aea_ledger_ethereum.chainlist.DOWNLOAD_TIMEOUT"></a>
+
+#### DOWNLOAD`_`TIMEOUT
+
+seconds
+
+<a id="plugins.aea-ledger-ethereum.aea_ledger_ethereum.chainlist.DOWNLOAD_RETRY_DELAY"></a>
+
+#### DOWNLOAD`_`RETRY`_`DELAY
+
+seconds between attempts after a failed download
+
 <a id="plugins.aea-ledger-ethereum.aea_ledger_ethereum.chainlist.PROBE_TIMEOUT"></a>
 
 #### PROBE`_`TIMEOUT
 
 seconds per probe
+
+<a id="plugins.aea-ledger-ethereum.aea_ledger_ethereum.chainlist.PROBE_ALL_TIMEOUT"></a>
+
+#### PROBE`_`ALL`_`TIMEOUT
+
+seconds for all probes together
 
 <a id="plugins.aea-ledger-ethereum.aea_ledger_ethereum.chainlist.MAX_BLOCK_LAG"></a>
 
@@ -47,18 +65,15 @@ def probe_rpc(
 
 Probe *url* for its chain ID and latest block.
 
-Returns ``(url, latency_ms, block_number)`` on success, ``None`` on
-failure or when *url* does not serve *chain_id*.
-
 **Arguments**:
 
 - `url`: RPC endpoint URL to probe.
 - `chain_id`: numeric EVM chain identifier the RPC must serve.
-- `timeout`: timeout in seconds, shared by both requests.
+- `timeout`: socket timeout in seconds, shared by both requests.
 
 **Returns**:
 
-tuple of (url, latency_ms, block_number) or None on failure.
+(url, latency_ms, block_number), or None unless it serves chain_id.
 
 <a id="plugins.aea-ledger-ethereum.aea_ledger_ethereum.chainlist.RPCNode"></a>
 
@@ -110,7 +125,7 @@ Initialise with nothing downloaded.
 def get(force_refresh: bool = False) -> List[Dict[str, Any]]
 ```
 
-Return the list, downloading it when missing, expired or forced.
+Return the list, downloading it when due or forced.
 
 <a id="plugins.aea-ledger-ethereum.aea_ledger_ethereum.chainlist.ChainlistRPC"></a>
 
@@ -140,7 +155,7 @@ Initialise with empty RPC data.
 def fetch_data(force_refresh: bool = False) -> None
 ```
 
-Fetch RPC data from chainlist.org (kept in memory for 24h).
+Load the RPC data, reusing the in-memory list until it expires.
 
 <a id="plugins.aea-ledger-ethereum.aea_ledger_ethereum.chainlist.ChainlistRPC.get_rpcs"></a>
 

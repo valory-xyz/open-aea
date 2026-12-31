@@ -26,9 +26,7 @@ fallback RPCs for the RPC rotation system.  The downloaded list is kept in
 memory, one copy per process.
 """
 
-# All bare except-Exception clauses in this module are intentional:
-# they guard optional I/O (HTTP probes, list downloads) where any failure
-# is logged and silently swallowed so the caller can degrade gracefully.
+# Chainlist is optional: a failed download or probe must never reach the caller.
 # pylint: disable=broad-exception-caught
 
 import json
@@ -38,7 +36,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -48,8 +46,11 @@ _logger = logging.getLogger(__name__)
 
 CHAINLIST_URL = "https://chainlist.org/rpcs.json"
 CACHE_TTL = 86400  # 24 hours
+DOWNLOAD_TIMEOUT = 10.0  # seconds
+DOWNLOAD_RETRY_DELAY = 300  # seconds between attempts after a failed download
 MAX_CHAINLIST_CANDIDATES = 15
 PROBE_TIMEOUT = 5.0  # seconds per probe
+PROBE_ALL_TIMEOUT = 15.0  # seconds for all probes together
 MAX_BLOCK_LAG = 10  # blocks behind median → stale
 MAX_RPCS = 20  # don't enrich beyond this
 
@@ -88,17 +89,21 @@ def probe_rpc(
 ) -> Optional[Tuple[str, float, int]]:
     """Probe *url* for its chain ID and latest block.
 
-    Returns ``(url, latency_ms, block_number)`` on success, ``None`` on
-    failure or when *url* does not serve *chain_id*.
-
     :param url: RPC endpoint URL to probe.
     :param chain_id: numeric EVM chain identifier the RPC must serve.
-    :param timeout: timeout in seconds, shared by both requests.
-    :return: tuple of (url, latency_ms, block_number) or None on failure.
+    :param timeout: socket timeout in seconds, shared by both requests.
+    :return: (url, latency_ms, block_number), or None unless it serves chain_id.
     """
     try:
         probe_start = time.monotonic()
-        if _call_rpc(url, "eth_chainId", timeout) != chain_id:
+        served_chain_id = _call_rpc(url, "eth_chainId", timeout)
+        if served_chain_id != chain_id:
+            _logger.debug(
+                "ChainList: left out %s: it serves chain %d, not %d",
+                url,
+                served_chain_id,
+                chain_id,
+            )
             return None
         start = time.monotonic()
         remaining = timeout - (start - probe_start)
@@ -107,7 +112,8 @@ def probe_rpc(
         block = _call_rpc(url, "eth_blockNumber", remaining)
         latency_ms = (time.monotonic() - start) * 1000
         return (url, latency_ms, block) if block > 0 else None
-    except Exception:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001
+        _logger.debug("ChainList: left out %s: %s", url, exc)
         return None
 
 
@@ -151,19 +157,16 @@ def _filter_candidates(
 def _probe_candidates(
     candidates: List[str], chain_id: int
 ) -> List[Tuple[str, float, int]]:
-    """Probe candidates in parallel, return successful results."""
-    results: List[Tuple[str, float, int]] = []
-    n_workers = min(len(candidates), 10)
-    with ThreadPoolExecutor(max_workers=n_workers) as pool:
-        futures = {pool.submit(probe_rpc, url, chain_id): url for url in candidates}
-        for future in as_completed(futures, timeout=15):
-            try:
-                result = future.result()
-                if result is not None:
-                    results.append(result)
-            except Exception:  # nosec B110  # noqa: BLE001
-                pass
-    return results
+    """Probe candidates in parallel, return those that pass in time."""
+    pool = ThreadPoolExecutor(max_workers=min(len(candidates), 10))
+    try:
+        futures = [pool.submit(probe_rpc, url, chain_id) for url in candidates]
+        done, _ = wait(futures, timeout=PROBE_ALL_TIMEOUT)
+    finally:
+        # Leaving a stuck probe behind keeps the results of the others.
+        pool.shutdown(wait=False, cancel_futures=True)
+    results = [future.result() for future in futures if future in done]
+    return [result for result in results if result is not None]
 
 
 def _rank_and_select(
@@ -205,35 +208,38 @@ class _SharedList:
         """Initialise with nothing downloaded."""
         self._lock = threading.Lock()
         self._data: List[Dict[str, Any]] = []
-        self._fetched_at = 0.0
-        self._attempts = 0
+        self._refresh_at = 0.0
 
     def get(self, force_refresh: bool = False) -> List[Dict[str, Any]]:
-        """Return the list, downloading it when missing, expired or forced."""
-        attempts_seen = self._attempts
-        with self._lock:
-            # A download that ended while this thread waited serves it too,
-            # so a slow failure is not repeated once per thread.
-            is_answered = self._attempts != attempts_seen
-            is_fresh = bool(self._data) and time.time() - self._fetched_at < CACHE_TTL
-            if not is_answered and (force_refresh or not is_fresh):
-                self._download()
-            return self._data
+        """Return the list, downloading it when due or forced."""
+        # Bounded, so a stalled download never keeps another caller from starting.
+        if self._lock.acquire(timeout=DOWNLOAD_TIMEOUT):
+            try:
+                if force_refresh or time.time() >= self._refresh_at:
+                    self._download()
+            finally:
+                self._lock.release()
+        return self._data
 
     def _download(self) -> None:
         """Replace the list; on failure keep the one in memory."""
         try:
             req = urllib.request.Request(CHAINLIST_URL)
-            with urllib.request.urlopen(req, timeout=10) as resp:  # nosec B310
+            with urllib.request.urlopen(  # nosec B310
+                req, timeout=DOWNLOAD_TIMEOUT
+            ) as resp:
                 data = json.loads(resp.read())
             if not isinstance(data, list) or not data:
-                raise ValueError("Chainlist returned no RPC list")
+                raise ValueError("the reply is not a list of chains")
             self._data = data
-            self._fetched_at = time.time()
+            self._refresh_at = time.time() + CACHE_TTL
         except Exception as exc:  # noqa: BLE001
-            _logger.debug("Chainlist fetch failed: %s", exc)
-        finally:
-            self._attempts += 1
+            self._refresh_at = time.time() + DOWNLOAD_RETRY_DELAY
+            _logger.warning(
+                "Chainlist download failed, %s: %s",
+                "keeping the older list" if self._data else "no backup RPCs",
+                exc,
+            )
 
 
 _shared_list = _SharedList()
@@ -250,7 +256,7 @@ class ChainlistRPC:
         self._data: List[Dict[str, Any]] = []
 
     def fetch_data(self, force_refresh: bool = False) -> None:
-        """Fetch RPC data from chainlist.org (kept in memory for 24h)."""
+        """Load the RPC data, reusing the in-memory list until it expires."""
         self._data = _shared_list.get(force_refresh=force_refresh)
 
     def get_rpcs(self, chain_id: int) -> List[RPCNode]:
@@ -300,6 +306,11 @@ class ChainlistRPC:
 
         results = _probe_candidates(candidates, chain_id)
         if not results:
+            _logger.warning(
+                "ChainList: none of %d candidates serves chain %d",
+                len(candidates),
+                chain_id,
+            )
             return []
 
         return _rank_and_select(results, candidates, chain_id, max_results)
