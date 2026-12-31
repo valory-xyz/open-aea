@@ -69,6 +69,14 @@ def _response(body: Any) -> MagicMock:
     return response
 
 
+def _streamed_response(body: io.BytesIO, is_gzip: bool = False) -> MagicMock:
+    """Build a urlopen response that reads from *body*."""
+    response = _response(None)
+    response.headers = {"Content-Encoding": "gzip"} if is_gzip else {}
+    response.read.side_effect = body.read
+    return response
+
+
 class FakeNetwork:
     """Answers urlopen for Chainlist and for JSON-RPC endpoints."""
 
@@ -195,13 +203,14 @@ class TestProbeRpc:
         [
             (None, "eth_blockNumber replied {'jsonrpc': '2.0', 'id': 1"),
             ("0x0", "its latest block is 0"),
+            ("0x" + "f" * 65, "eth_blockNumber replied {'jsonrpc': '2.0', 'id': 1"),
             (TimeoutError(), "TimeoutError()"),
         ],
     )
     def test_probe_rejects_unreadable_block(
         self, block: Any, reason: str, caplog: pytest.LogCaptureFixture
     ) -> None:
-        """A missing, zero or failed block number leaves the RPC out."""
+        """A missing, zero, oversized or failed block number leaves the RPC out."""
         with patch(
             URLOPEN, side_effect=FakeNetwork(eth_blockNumber=block)
         ), caplog.at_level("DEBUG"):
@@ -237,9 +246,9 @@ class TestProbeRpc:
         """A reply is read up to a limit, and a longer one leaves the RPC out."""
         padding = " " * MAX_RPC_REPLY_BYTES
         body = io.BytesIO(f'{{"result": "{hex(CHAIN_ID)}"{padding}}}'.encode())
-        response = _response(None)
-        response.read.side_effect = body.read
-        with patch(URLOPEN, return_value=response), caplog.at_level("DEBUG"):
+        with patch(URLOPEN, return_value=_streamed_response(body)), caplog.at_level(
+            "DEBUG"
+        ):
             assert probe_rpc(RPC_URL, CHAIN_ID) is None
         assert body.tell() == MAX_RPC_REPLY_BYTES + 1
         assert f"eth_chainId reply is over {MAX_RPC_REPLY_BYTES} bytes" in caplog.text
@@ -390,11 +399,11 @@ class TestProbeCandidates:
 
         with patch.object(
             threading.Thread, "start", lambda thread: next(starts)(thread)
-        ), patch(URLOPEN, side_effect=FakeNetwork()), caplog.at_level("DEBUG"):
+        ), patch(URLOPEN, side_effect=FakeNetwork()), caplog.at_level("WARNING"):
             results = chainlist._probe_candidates([RPC_URL, unstarted_url], CHAIN_ID)
 
         assert [url for url, _, _ in results] == [RPC_URL]
-        assert f"left out {unstarted_url}: RuntimeError('no new" in caplog.text
+        assert f"could not probe {unstarted_url}: RuntimeError('no new" in caplog.text
 
 
 # ---------------------------------------------------------------------------
@@ -615,10 +624,8 @@ class TestFetchData:
 
     def test_compressed_list_is_read(self) -> None:
         """The list is requested compressed, and read when it comes so."""
-        response = _response(None)
-        response.headers = {"Content-Encoding": "gzip"}
         body = io.BytesIO(gzip.compress(json.dumps(RPC_LIST).encode()))
-        response.read.side_effect = body.read
+        response = _streamed_response(body, is_gzip=True)
         with patch(URLOPEN, return_value=response) as urlopen:
             assert [node.url for node in ChainlistRPC().get_rpcs(CHAIN_ID)] == [RPC_URL]
         request = urlopen.call_args.args[0]
@@ -629,15 +636,13 @@ class TestFetchData:
     def test_list_is_read_up_to_a_limit(
         self, is_gzip: bool, extra: int, caplog: pytest.LogCaptureFixture
     ) -> None:
-        """A longer list, also once unpacked, isn't read to its end or used."""
+        """A list over the limit, measured after unpacking, isn't used."""
         limit = 1000
         data = json.dumps(RPC_LIST).encode().ljust(limit + extra)
         body = io.BytesIO(
             gzip.compress(data) if is_gzip else data + b" " * limit * extra
         )
-        response = _response(None)
-        response.headers = {"Content-Encoding": "gzip"} if is_gzip else {}
-        response.read.side_effect = body.read
+        response = _streamed_response(body, is_gzip)
         with patch("aea_ledger_ethereum.chainlist.MAX_CHAINLIST_BYTES", limit), patch(
             URLOPEN, return_value=response
         ):
@@ -649,9 +654,7 @@ class TestFetchData:
     def test_unpacking_stops_at_the_limit(self) -> None:
         """The rest of a compressed reply that is too long isn't even received."""
         body = io.BytesIO(gzip.compress(os.urandom(2**20)))
-        response = _response(None)
-        response.headers = {"Content-Encoding": "gzip"}
-        response.read.side_effect = body.read
+        response = _streamed_response(body, is_gzip=True)
         with patch("aea_ledger_ethereum.chainlist.MAX_CHAINLIST_BYTES", 1000), patch(
             URLOPEN, return_value=response
         ):

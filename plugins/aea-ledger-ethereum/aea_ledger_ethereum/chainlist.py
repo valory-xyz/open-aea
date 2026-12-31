@@ -30,6 +30,7 @@ memory, one copy per process.
 # pylint: disable=broad-exception-caught
 
 import gzip
+import io
 import json
 import logging
 import re
@@ -52,7 +53,7 @@ CHAINLIST_URL = "https://chainlist.org/rpcs.json"
 CACHE_TTL = 86400  # 24 hours
 DOWNLOAD_TIMEOUT = 10.0  # seconds for the whole download
 DOWNLOAD_RETRY_DELAY = 300  # seconds between attempts after a failed download
-MAX_CHAINLIST_BYTES = 32 * 1024 * 1024  # unpacked; many times the size of the list
+MAX_CHAINLIST_BYTES = 32 * 1024 * 1024  # after unpacking
 MAX_CHAINLIST_CANDIDATES = 15
 PROBE_TIMEOUT = 5.0  # seconds per probe
 PROBE_ALL_TIMEOUT = 15.0  # seconds for all probes together
@@ -107,6 +108,14 @@ def _run_in_daemon(task: Callable[..., T], *args: Any) -> "Future[T]":
     return future
 
 
+def _read_up_to(reader: io.BufferedIOBase, limit: int, name: str) -> bytes:
+    """Return the whole body of *reader*, which may hold *limit* bytes at most."""
+    body = reader.read(limit + 1)
+    if len(body) > limit:
+        raise ValueError(f"{name} is over {limit} bytes")
+    return body
+
+
 def _call_rpc(url: str, method: str, timeout: float) -> int:
     """Call the parameterless *method* on *url* and return its hex quantity."""
     payload = json.dumps(
@@ -118,12 +127,10 @@ def _call_rpc(url: str, method: str, timeout: float) -> int:
         headers={"Content-Type": "application/json"},
     )
     with urllib.request.urlopen(req, timeout=timeout) as resp:  # nosec B310
-        body = resp.read(MAX_RPC_REPLY_BYTES + 1)
-    if len(body) > MAX_RPC_REPLY_BYTES:
-        raise ValueError(f"{method} reply is over {MAX_RPC_REPLY_BYTES} bytes")
+        body = _read_up_to(resp, MAX_RPC_REPLY_BYTES, f"{method} reply")
     reply = json.loads(body)
     result = str(reply.get("result"))
-    if not re.fullmatch("0x[0-9a-fA-F]+", result):
+    if not re.fullmatch("0x[0-9a-fA-F]{1,64}", result):
         raise ValueError(f"{method} replied {str(reply)[:MAX_LOGGED_REPLY]}")
     return int(result, 16)
 
@@ -217,7 +224,7 @@ def _probe_candidates(
             continue
         error = future.exception()
         if error is not None:
-            _logger.debug("ChainList: left out %s: %r", url, error)
+            _logger.warning("ChainList: could not probe %s: %r", url, error)
             continue
         result = future.result()
         if result is not None:
@@ -286,9 +293,7 @@ def _download_list() -> List[Dict[str, Any]]:
     with urllib.request.urlopen(req, timeout=DOWNLOAD_TIMEOUT) as resp:  # nosec B310
         is_gzip = resp.headers.get("Content-Encoding") == "gzip"
         reader = gzip.GzipFile(fileobj=resp) if is_gzip else resp
-        body = reader.read(MAX_CHAINLIST_BYTES + 1)
-    if len(body) > MAX_CHAINLIST_BYTES:
-        raise ValueError(f"the list is over {MAX_CHAINLIST_BYTES} bytes")
+        body = _read_up_to(reader, MAX_CHAINLIST_BYTES, "the list")
     data = json.loads(body)
     entries = data if isinstance(data, list) else []
     chains = [entry for entry in entries if _is_chain(entry)]

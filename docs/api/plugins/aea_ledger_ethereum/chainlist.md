@@ -32,7 +32,7 @@ seconds between attempts after a failed download
 
 #### MAX`_`CHAINLIST`_`BYTES
 
-unpacked; many times the size of the list
+after unpacking
 
 <a id="plugins.aea-ledger-ethereum.aea_ledger_ethereum.chainlist.PROBE_TIMEOUT"></a>
 
