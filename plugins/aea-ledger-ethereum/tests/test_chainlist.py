@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 # ------------------------------------------------------------------------------
 #
-#   Copyright 2024-2026 Valory AG
+#   Copyright 2024-2027 Valory AG
 #
 #   Licensed under the Apache License, Version 2.0 (the "License");
 #   you may not use this file except in compliance with the License.
@@ -19,14 +19,33 @@
 
 """Tests for the Chainlist RPC enrichment module."""
 
+import gzip
+import importlib.util
+import io
 import json
+import os
+import sys
+import tempfile
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 from unittest.mock import MagicMock, patch
 
 import pytest
+from aea_ledger_ethereum import chainlist
 from aea_ledger_ethereum.chainlist import (
+    CACHE_TTL,
+    CHAINLIST_URL,
     ChainlistRPC,
+    DOWNLOAD_RETRY_DELAY,
+    DOWNLOAD_TIMEOUT,
+    MAX_BLOCK_LAG,
     MAX_CHAINLIST_CANDIDATES,
+    MAX_LOGGED_REPLY,
+    MAX_RPC_REPLY_BYTES,
     RPCNode,
+    _SharedList,
     _filter_candidates,
     _is_template_url,
     _normalize_url,
@@ -34,6 +53,62 @@ from aea_ledger_ethereum.chainlist import (
     enrich_rpc_urls,
     probe_rpc,
 )
+
+URLOPEN = "aea_ledger_ethereum.chainlist.urllib.request.urlopen"
+CHAIN_ID = 100
+RPC_URL = "https://rpc.example.com"
+RPC_LIST = [{"chainId": CHAIN_ID, "name": "Test", "rpc": [{"url": RPC_URL}]}]
+
+
+def _response(body: Any) -> MagicMock:
+    """Build a urlopen response carrying *body* as JSON."""
+    response = MagicMock()
+    response.read.return_value = json.dumps(body).encode()
+    response.__enter__.return_value = response
+    response.__exit__.return_value = False
+    return response
+
+
+def _streamed_response(body: io.BytesIO, is_gzip: bool = False) -> MagicMock:
+    """Build a urlopen response that reads from *body*."""
+    response = _response(None)
+    response.headers = {"Content-Encoding": "gzip"} if is_gzip else {}
+    response.read.side_effect = body.read
+    return response
+
+
+class FakeNetwork:
+    """Answers urlopen for Chainlist and for JSON-RPC endpoints."""
+
+    def __init__(self, rpc_list: Any = None, **results: Any) -> None:
+        """Set the Chainlist reply (None: unreachable) and result per method."""
+        self.rpc_list = rpc_list
+        self.results: Dict[str, Any] = {
+            "eth_chainId": hex(CHAIN_ID),
+            "eth_blockNumber": "0x1A4B5C",
+            **results,
+        }
+        self.downloads = 0
+
+    def __call__(self, request: Any, timeout: Optional[float] = None) -> MagicMock:
+        """Answer one request."""
+        if request.full_url == CHAINLIST_URL:
+            self.downloads += 1
+            if self.rpc_list is None:
+                raise OSError("unreachable")
+            return _response(self.rpc_list)
+        result = self.results[json.loads(request.data)["method"]]
+        if isinstance(result, Exception):
+            raise result
+        return _response({"jsonrpc": "2.0", "id": 1, "result": result})
+
+
+@pytest.fixture(autouse=True)
+def fresh_shared_list() -> Iterator[None]:
+    """Give each test its own in-memory list."""
+    with patch("aea_ledger_ethereum.chainlist._shared_list", _SharedList()):
+        yield
+
 
 # ---------------------------------------------------------------------------
 # URL helpers
@@ -80,54 +155,119 @@ class TestIsTemplateUrl:
 class TestProbeRpc:
     """Tests for probe_rpc."""
 
-    @patch("aea_ledger_ethereum.chainlist.time.monotonic", side_effect=[1.0, 1.5])
-    @patch("aea_ledger_ethereum.chainlist.urllib.request.urlopen")
-    def test_success(self, mock_urlopen: MagicMock, _mono: MagicMock) -> None:
-        """Successful probe returns (url, latency, block)."""
-        mock_resp = MagicMock()
-        mock_resp.read.return_value = json.dumps(
-            {"jsonrpc": "2.0", "result": "0x1A4B5C", "id": 1}
-        ).encode()
-        mock_resp.__enter__ = MagicMock(return_value=mock_resp)
-        mock_resp.__exit__ = MagicMock(return_value=False)
-        mock_urlopen.return_value = mock_resp
+    @patch("aea_ledger_ethereum.chainlist.time.monotonic", side_effect=[0.5, 1.0, 1.5])
+    def test_probe_accepts_matching_chain(self, _mono: MagicMock) -> None:
+        """An RPC on the requested chain returns (url, latency, block)."""
+        with patch(URLOPEN, side_effect=FakeNetwork()):
+            assert probe_rpc(RPC_URL, CHAIN_ID) == (RPC_URL, 500.0, 0x1A4B5C)
 
-        result = probe_rpc("https://rpc.example.com")
+    def test_probe_rejects_other_chain(self, caplog: pytest.LogCaptureFixture) -> None:
+        """An RPC on another chain is left out."""
+        with patch(
+            URLOPEN, side_effect=FakeNetwork(eth_chainId="0x1")
+        ), caplog.at_level("DEBUG"):
+            assert probe_rpc(RPC_URL, CHAIN_ID) is None
+        assert f"{RPC_URL}: it serves chain 1, not {CHAIN_ID}" in caplog.text
+
+    @pytest.mark.parametrize(
+        "chain_id",
+        [
+            None,
+            "",
+            "gnosis",
+            "64",
+            "0x_64",
+            "0x6_4",
+            CHAIN_ID,
+            {},
+            TimeoutError("timed out"),
+        ],
+    )
+    def test_probe_rejects_unreadable_chain_id(self, chain_id: Any) -> None:
+        """A missing, malformed or failed chain ID leaves the RPC out."""
+        with patch(URLOPEN, side_effect=FakeNetwork(eth_chainId=chain_id)):
+            assert probe_rpc(RPC_URL, CHAIN_ID) is None
+
+    def test_unreadable_reply_is_logged_up_to_a_limit(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """The log shows only the start of a long unreadable reply."""
+        network = FakeNetwork(eth_chainId="x" * MAX_LOGGED_REPLY + "end")
+        with patch(URLOPEN, side_effect=network), caplog.at_level("DEBUG"):
+            assert probe_rpc(RPC_URL, CHAIN_ID) is None
+        assert "eth_chainId replied {'jsonrpc'" in caplog.text
+        assert "end" not in caplog.text
+
+    @pytest.mark.parametrize(
+        ("block", "reason"),
+        [
+            (None, "eth_blockNumber replied {'jsonrpc': '2.0', 'id': 1"),
+            ("0x0", "its latest block is 0"),
+            ("0x" + "f" * 65, "eth_blockNumber replied {'jsonrpc': '2.0', 'id': 1"),
+            (TimeoutError(), "TimeoutError()"),
+        ],
+    )
+    def test_probe_rejects_unreadable_block(
+        self, block: Any, reason: str, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """A missing, zero, oversized or failed block number leaves the RPC out."""
+        with patch(
+            URLOPEN, side_effect=FakeNetwork(eth_blockNumber=block)
+        ), caplog.at_level("DEBUG"):
+            assert probe_rpc(RPC_URL, CHAIN_ID) is None
+        assert f"left out {RPC_URL}: " in caplog.text
+        assert reason in caplog.text
+
+    def test_probe_accepts_the_largest_number(self) -> None:
+        """A number of 64 hex digits, the most an EVM value has, is read."""
+        network = FakeNetwork(eth_blockNumber="0x" + "f" * 64)
+        with patch(URLOPEN, side_effect=network):
+            result = probe_rpc(RPC_URL, CHAIN_ID)
         assert result is not None
-        url, latency, block = result
-        assert url == "https://rpc.example.com"
-        assert latency == 500.0
-        assert block == 0x1A4B5C
+        assert result[2] == 2**256 - 1
 
-    @patch("aea_ledger_ethereum.chainlist.urllib.request.urlopen")
-    def test_timeout_returns_none(self, mock_urlopen: MagicMock) -> None:
-        """Timeout returns None."""
-        mock_urlopen.side_effect = TimeoutError("timed out")
-        assert probe_rpc("https://slow.example.com") is None
+    @pytest.mark.parametrize(
+        ("clock", "timeouts"),
+        [([0.0, 2.0, 2.5], [5.0, 3.0]), ([0.0, 5.0], [5.0])],
+    )
+    def test_probe_requests_share_the_timeout(
+        self,
+        clock: List[float],
+        timeouts: List[float],
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """The block request gets what the chain ID request left, if anything."""
+        with patch(
+            "aea_ledger_ethereum.chainlist.time.monotonic", side_effect=clock
+        ), patch(URLOPEN, side_effect=FakeNetwork()) as urlopen, caplog.at_level(
+            "DEBUG"
+        ):
+            result = probe_rpc(RPC_URL, CHAIN_ID, timeout=5.0)
+        assert [call.kwargs["timeout"] for call in urlopen.call_args_list] == timeouts
+        is_left_out = len(timeouts) == 1
+        assert (result is None) == is_left_out
+        assert (f"left out {RPC_URL}: no time left" in caplog.text) == is_left_out
 
-    @patch("aea_ledger_ethereum.chainlist.urllib.request.urlopen")
-    def test_zero_block_returns_none(self, mock_urlopen: MagicMock) -> None:
-        """Block number 0x0 returns None."""
-        mock_resp = MagicMock()
-        mock_resp.read.return_value = json.dumps(
-            {"jsonrpc": "2.0", "result": "0x0", "id": 1}
-        ).encode()
-        mock_resp.__enter__ = MagicMock(return_value=mock_resp)
-        mock_resp.__exit__ = MagicMock(return_value=False)
-        mock_urlopen.return_value = mock_resp
-        assert probe_rpc("https://rpc.example.com") is None
+    def test_probe_rejects_oversized_reply(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """A reply is read up to a limit, and a longer one leaves the RPC out."""
+        padding = " " * MAX_RPC_REPLY_BYTES
+        body = io.BytesIO(f'{{"result": "{hex(CHAIN_ID)}"{padding}}}'.encode())
+        with patch(URLOPEN, return_value=_streamed_response(body)), caplog.at_level(
+            "DEBUG"
+        ):
+            assert probe_rpc(RPC_URL, CHAIN_ID) is None
+        assert body.tell() == MAX_RPC_REPLY_BYTES + 1
+        assert f"eth_chainId reply is over {MAX_RPC_REPLY_BYTES} bytes" in caplog.text
 
-    @patch("aea_ledger_ethereum.chainlist.urllib.request.urlopen")
-    def test_null_result_returns_none(self, mock_urlopen: MagicMock) -> None:
-        """Null result returns None."""
-        mock_resp = MagicMock()
-        mock_resp.read.return_value = json.dumps(
-            {"jsonrpc": "2.0", "result": None, "id": 1}
-        ).encode()
-        mock_resp.__enter__ = MagicMock(return_value=mock_resp)
-        mock_resp.__exit__ = MagicMock(return_value=False)
-        mock_urlopen.return_value = mock_resp
-        assert probe_rpc("https://rpc.example.com") is None
+    def test_probe_accepts_reply_at_the_size_limit(self) -> None:
+        """A reply of exactly the largest size is read."""
+        response = _response(None)
+        reply = f'{{"result": "{hex(CHAIN_ID)}"}}'.encode()
+        response.read.side_effect = lambda _: reply.ljust(MAX_RPC_REPLY_BYTES)
+        with patch(URLOPEN, return_value=response):
+            assert probe_rpc(RPC_URL, CHAIN_ID) is not None
 
 
 # ---------------------------------------------------------------------------
@@ -177,14 +317,28 @@ class TestFilterCandidates:
         result = _filter_candidates(nodes, set())
         assert result == ["https://good.com"]
 
-    def test_filters_templates(self) -> None:
+    @pytest.mark.parametrize("url", [5, None, "https://[bad"])
+    def test_unusable_url_is_left_out(
+        self, url: Any, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """An unusable URL is left out; the other RPCs of its chain are kept."""
+        rpc_list = [{"chainId": CHAIN_ID, "rpc": [{"url": url}, {"url": RPC_URL}]}]
+        with patch(URLOPEN, side_effect=FakeNetwork(rpc_list)), caplog.at_level(
+            "DEBUG"
+        ):
+            assert enrich_rpc_urls([], chain_id=CHAIN_ID) == [RPC_URL]
+        assert f"left out {url!r}: not an HTTPS URL" in caplog.text
+
+    def test_filters_templates(self, caplog: pytest.LogCaptureFixture) -> None:
         """Template URLs are filtered out."""
         nodes = [
             RPCNode(url="https://rpc.com/${API_KEY}", is_working=True),
             RPCNode(url="https://good.com", is_working=True),
         ]
-        result = _filter_candidates(nodes, set())
+        with caplog.at_level("DEBUG"):
+            result = _filter_candidates(nodes, set())
         assert result == ["https://good.com"]
+        assert "left out 'https://rpc.com/${API_KEY}': it needs" in caplog.text
 
     def test_deduplicates_existing(self) -> None:
         """Existing URLs are deduplicated."""
@@ -207,6 +361,60 @@ class TestFilterCandidates:
 
 
 # ---------------------------------------------------------------------------
+# _probe_candidates
+# ---------------------------------------------------------------------------
+
+
+class TestProbeCandidates:
+    """Tests for _probe_candidates."""
+
+    def test_stuck_probe_keeps_other_results(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """A probe that hangs is left behind; the RPCs that passed are kept."""
+        stuck_url = "https://stuck.example"
+        is_released = threading.Event()
+        is_stuck_probe_over = threading.Event()
+        is_daemon: List[bool] = []
+
+        def probe(url: str, chain_id: int) -> Tuple[str, float, int]:
+            is_daemon.append(threading.current_thread().daemon)
+            if url == stuck_url:
+                is_released.wait(timeout=10)
+                is_stuck_probe_over.set()
+            return (url, 1.0, 100)
+
+        with patch("aea_ledger_ethereum.chainlist.PROBE_ALL_TIMEOUT", 0.2), patch(
+            "aea_ledger_ethereum.chainlist.probe_rpc", side_effect=probe
+        ), caplog.at_level("DEBUG"):
+            try:
+                results = chainlist._probe_candidates([stuck_url, RPC_URL], CHAIN_ID)
+                assert not is_stuck_probe_over.is_set()
+            finally:
+                is_released.set()
+
+        assert [url for url, _, _ in results] == [RPC_URL]
+        assert is_daemon == [True, True]
+        assert f"left out {stuck_url}: its probe did not finish" in caplog.text
+
+    def test_probe_that_cannot_start_keeps_other_results(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """An RPC whose thread can't be started is left out; the others are kept."""
+        unstarted_url = "https://unstarted.example"
+        start = threading.Thread.start
+        starts = iter([start, MagicMock(side_effect=RuntimeError("no new thread"))])
+
+        with patch.object(
+            threading.Thread, "start", lambda thread: next(starts)(thread)
+        ), patch(URLOPEN, side_effect=FakeNetwork()), caplog.at_level("WARNING"):
+            results = chainlist._probe_candidates([RPC_URL, unstarted_url], CHAIN_ID)
+
+        assert [url for url, _, _ in results] == [RPC_URL]
+        assert f"could not probe {unstarted_url}: RuntimeError('no new" in caplog.text
+
+
+# ---------------------------------------------------------------------------
 # _rank_and_select
 # ---------------------------------------------------------------------------
 
@@ -224,15 +432,23 @@ class TestRankAndSelect:
         selected = _rank_and_select(results, [], chain_id=100, max_results=3)
         assert selected == ["https://fast.com", "https://med.com", "https://slow.com"]
 
-    def test_filters_stale(self) -> None:
+    def test_filters_stale(self, caplog: pytest.LogCaptureFixture) -> None:
         """Stale RPCs lagging behind median block are filtered out."""
+        stale_block = 1000 - MAX_BLOCK_LAG - 1
         results = [
             ("https://fresh.com", 50.0, 1000),
-            ("https://stale.com", 30.0, 900),  # 100 blocks behind
-            ("https://ok.com", 60.0, 999),
+            ("https://stale.com", 30.0, stale_block),
+            ("https://ok.com", 60.0, stale_block + 1),
+            ("https://new.com", 70.0, 1001),
+            ("https://newer.com", 80.0, 1002),
         ]
-        selected = _rank_and_select(results, [], chain_id=100, max_results=5)
+        with caplog.at_level("DEBUG"):
+            selected = _rank_and_select(results, [], chain_id=100, max_results=2)
         assert selected == ["https://fresh.com", "https://ok.com"]
+        assert [r.getMessage() for r in caplog.records if r.levelname == "DEBUG"] == [
+            f"ChainList: left out https://stale.com: its block {stale_block}"
+            " is behind the median 1000"
+        ]
 
     def test_respects_max_results(self) -> None:
         """Output is capped at max_results."""
@@ -267,6 +483,26 @@ class TestChainlistRPC:
             assert result[0].url == "https://rpc1.example.com"
             assert result[1].tracking == "yes"
 
+    def test_rpc_that_is_not_an_object_is_left_out(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """A malformed RPC is left out; the other RPCs of its chain are kept."""
+        malformed = ["bad", "x" * MAX_LOGGED_REPLY + "end"]
+        rpc_list = [{"chainId": CHAIN_ID, "rpc": [*malformed, {"url": RPC_URL}]}]
+        with patch(URLOPEN, side_effect=FakeNetwork(rpc_list)), caplog.at_level(
+            "DEBUG"
+        ):
+            assert enrich_rpc_urls([], chain_id=CHAIN_ID) == [RPC_URL]
+        assert "left out 'bad': not an RPC object" in caplog.text
+        assert "xxx: not an RPC object" in caplog.text
+        assert "end" not in caplog.text
+
+    def test_rpc_without_a_url_is_left_out(self) -> None:
+        """The other RPCs of its chain are kept."""
+        rpc_list = [{"chainId": CHAIN_ID, "rpc": [{}, {"url": RPC_URL}]}]
+        with patch(URLOPEN, side_effect=FakeNetwork(rpc_list)):
+            assert enrich_rpc_urls([], chain_id=CHAIN_ID) == [RPC_URL]
+
     def test_get_rpcs_chain_not_found(self) -> None:
         """Unknown chain_id returns empty list."""
         with patch.object(ChainlistRPC, "fetch_data"):
@@ -294,25 +530,63 @@ class TestChainlistRPC:
         result = cl.get_validated_rpcs(100, existing_rpcs=[])
         assert result == ["https://good2.com", "https://good1.com"]
 
-    @patch.object(ChainlistRPC, "get_rpcs")
-    def test_returns_empty_on_no_rpcs(self, mock_get_rpcs: MagicMock) -> None:
-        """Returns empty when no RPCs exist for chain."""
-        mock_get_rpcs.return_value = []
-        cl = ChainlistRPC()
-        assert cl.get_validated_rpcs(100, existing_rpcs=[]) == []
+    @pytest.mark.parametrize(
+        "entries",
+        [
+            [],
+            [{"chainId": CHAIN_ID}],
+            [{"chainId": CHAIN_ID, "rpc": []}],
+            [{"name": "x" * MAX_LOGGED_REPLY}, {"chainId": CHAIN_ID, "rpc": None}],
+        ],
+    )
+    def test_chain_without_rpcs_is_named_in_a_warning(
+        self, entries: List[Any], caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """A chain that is missing, empty or left out as malformed is named."""
+        rpc_list = [*entries, {"chainId": 1, "rpc": [{"url": RPC_URL}]}]
+        with patch(URLOPEN, side_effect=FakeNetwork(rpc_list)), caplog.at_level(
+            "WARNING"
+        ):
+            assert ChainlistRPC().get_validated_rpcs(CHAIN_ID, existing_rpcs=[]) == []
+        assert f"no RPCs listed for chain {CHAIN_ID}" in caplog.text
+
+    def test_missing_list_is_named_in_a_warning(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """Without a list, the warning doesn't say that the chain has no RPCs."""
+        with patch(URLOPEN, side_effect=FakeNetwork()), caplog.at_level("WARNING"):
+            assert ChainlistRPC().get_validated_rpcs(CHAIN_ID, existing_rpcs=[]) == []
+        assert f"no list available for chain {CHAIN_ID}" in caplog.text
+        assert "no RPCs listed" not in caplog.text
+
+    def test_chain_without_new_usable_rpcs_is_named_in_a_warning(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """A chain whose RPCs are all unusable or configured is named."""
+        urls = ["wss://rpc.example.com", "https://rpc.com/${API_KEY}", RPC_URL]
+        rpc_list = [{"chainId": CHAIN_ID, "rpc": [{"url": url} for url in urls]}]
+        with patch(URLOPEN, side_effect=FakeNetwork(rpc_list)), caplog.at_level(
+            "WARNING"
+        ):
+            assert ChainlistRPC().get_validated_rpcs(CHAIN_ID, [RPC_URL]) == []
+        assert f"each of the 3 RPCs listed for chain {CHAIN_ID} is" in caplog.text
 
     @patch.object(ChainlistRPC, "get_rpcs")
     @patch("aea_ledger_ethereum.chainlist.probe_rpc")
     def test_returns_empty_when_all_probes_fail(
-        self, mock_probe: MagicMock, mock_get_rpcs: MagicMock
+        self,
+        mock_probe: MagicMock,
+        mock_get_rpcs: MagicMock,
+        caplog: pytest.LogCaptureFixture,
     ) -> None:
-        """Returns empty when all probes fail."""
+        """Returns empty and logs a warning when all probes fail."""
         mock_get_rpcs.return_value = [
             RPCNode(url="https://dead.com", is_working=True),
         ]
         mock_probe.return_value = None
         cl = ChainlistRPC()
         assert cl.get_validated_rpcs(100, existing_rpcs=[]) == []
+        assert "none of 1 candidates passed the probe for chain 100" in caplog.text
 
 
 # ---------------------------------------------------------------------------
@@ -321,61 +595,284 @@ class TestChainlistRPC:
 
 
 class TestFetchData:
-    """Tests for fetch_data caching behavior."""
+    """Tests for the in-memory list."""
 
-    def test_uses_cache_when_valid(self, tmp_path: "pytest.TempPathFactory") -> None:
-        """Valid cache is used without network fetch."""
-        cache_file = tmp_path / "rpcs.json"
-        cache_data = [{"chainId": 100, "name": "Test", "rpc": []}]
-        cache_file.write_text(json.dumps(cache_data))
-
-        with patch("aea_ledger_ethereum.chainlist._CACHE_PATH", cache_file):
-            with patch("aea_ledger_ethereum.chainlist.urllib.request.urlopen") as m:
-                cl = ChainlistRPC()
-                cl.fetch_data()
-                m.assert_not_called()
-                assert cl._data == cache_data
-
-    def test_fetches_when_cache_expired(
-        self, tmp_path: "pytest.TempPathFactory"
+    def test_list_file_is_ignored(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Expired cache triggers a fresh network fetch."""
-        cache_file = tmp_path / "rpcs.json"
-        cache_dir = tmp_path
-        fresh_data = [{"chainId": 100, "name": "Fresh", "rpc": []}]
+        """A list file in the temp folder is neither read nor changed."""
+        monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+        list_file = tmp_path / "aea_chainlist_cache" / "rpcs.json"
+        list_file.parent.mkdir()
+        list_file.write_text('[{"chainId": 100, "rpc": []}]')
 
-        mock_resp = MagicMock()
-        mock_resp.read.return_value = json.dumps(fresh_data).encode()
-        mock_resp.__enter__ = MagicMock(return_value=mock_resp)
-        mock_resp.__exit__ = MagicMock(return_value=False)
+        # A fresh copy, so that a path resolved at import also sees `tmp_path`.
+        spec = importlib.util.spec_from_file_location("chainlist", chainlist.__file__)
+        assert spec is not None and spec.loader is not None
+        module = importlib.util.module_from_spec(spec)
+        monkeypatch.setitem(sys.modules, "chainlist", module)
+        spec.loader.exec_module(module)
 
-        with patch("aea_ledger_ethereum.chainlist._CACHE_PATH", cache_file), patch(
-            "aea_ledger_ethereum.chainlist._CACHE_DIR", cache_dir
-        ), patch(
-            "aea_ledger_ethereum.chainlist.urllib.request.urlopen",
-            return_value=mock_resp,
-        ):
-            cl = ChainlistRPC()
-            cl.fetch_data(force_refresh=True)
-            assert cl._data == fresh_data
+        with patch(URLOPEN, side_effect=FakeNetwork(RPC_LIST)):
+            nodes = module.ChainlistRPC().get_rpcs(CHAIN_ID)
 
-    def test_falls_back_to_expired_cache(
-        self, tmp_path: "pytest.TempPathFactory"
+        assert [node.url for node in nodes] == [RPC_URL]
+
+        assert list_file.read_text() == '[{"chainId": 100, "rpc": []}]'
+        assert list(tmp_path.rglob("*.*")) == [list_file]
+
+    def test_list_reused_within_ttl(self) -> None:
+        """A second provider reuses a list that has not expired."""
+        network = FakeNetwork(RPC_LIST)
+        with patch(URLOPEN, side_effect=network) as urlopen:
+            ChainlistRPC().fetch_data()
+            assert ChainlistRPC().get_rpcs(CHAIN_ID)
+        assert network.downloads == 1
+        assert urlopen.call_args.kwargs["timeout"] == DOWNLOAD_TIMEOUT
+
+    def test_compressed_list_is_read(self) -> None:
+        """The list is requested compressed, and read when it comes so."""
+        body = io.BytesIO(gzip.compress(json.dumps(RPC_LIST).encode()))
+        response = _streamed_response(body, is_gzip=True)
+        with patch(URLOPEN, return_value=response) as urlopen:
+            assert [node.url for node in ChainlistRPC().get_rpcs(CHAIN_ID)] == [RPC_URL]
+        request = urlopen.call_args.args[0]
+        assert request.get_header("Accept-encoding") == "gzip"
+
+    def test_list_is_requested_with_own_user_agent(self) -> None:
+        """The request names its client, as Chainlist refuses Python's default."""
+        network = FakeNetwork(RPC_LIST)
+        with patch(URLOPEN, side_effect=network) as urlopen:
+            ChainlistRPC().fetch_data()
+        request = urlopen.call_args.args[0]
+        assert request.get_header("User-agent") == "open-aea"
+
+    @pytest.mark.parametrize("is_gzip", [False, True])
+    @pytest.mark.parametrize("size, expected", [(1000, RPC_LIST), (1001, [])])
+    def test_list_over_the_limit_is_not_used(
+        self,
+        is_gzip: bool,
+        size: int,
+        expected: List[Dict[str, Any]],
+        caplog: pytest.LogCaptureFixture,
     ) -> None:
-        """Network failure falls back to expired cache."""
-        cache_file = tmp_path / "rpcs.json"
-        old_data = [{"chainId": 100, "name": "Old", "rpc": []}]
-        cache_file.write_text(json.dumps(old_data))
-
-        with patch("aea_ledger_ethereum.chainlist._CACHE_PATH", cache_file), patch(
-            "aea_ledger_ethereum.chainlist.CACHE_TTL", 0
-        ), patch(
-            "aea_ledger_ethereum.chainlist.urllib.request.urlopen",
-            side_effect=Exception("network error"),
+        """A list over the limit, measured after unpacking, isn't used."""
+        data = json.dumps(RPC_LIST).encode().ljust(size)
+        body = io.BytesIO(gzip.compress(data) if is_gzip else data)
+        response = _streamed_response(body, is_gzip)
+        with patch("aea_ledger_ethereum.chainlist.MAX_CHAINLIST_BYTES", 1000), patch(
+            URLOPEN, return_value=response
         ):
-            cl = ChainlistRPC()
-            cl.fetch_data()
-            assert cl._data == old_data
+            assert _SharedList().get() == expected
+        assert ("the list is over 1000 bytes" in caplog.text) == (expected == [])
+
+    def test_a_list_of_3_mb_is_used(self) -> None:
+        """A list of this size is within the default limit."""
+        body = io.BytesIO(json.dumps(RPC_LIST).encode().ljust(3 * 2**20))
+        with patch(URLOPEN, return_value=_streamed_response(body)):
+            assert _SharedList().get() == RPC_LIST
+
+    def test_a_list_over_8_mb_is_not_used(self) -> None:
+        """A list of this size is over the default limit."""
+        body = io.BytesIO(json.dumps(RPC_LIST).encode().ljust(8 * 2**20 + 1))
+        with patch(URLOPEN, return_value=_streamed_response(body)):
+            assert _SharedList().get() == []
+
+    @pytest.mark.parametrize("is_gzip", [False, True])
+    def test_reading_stops_at_the_limit(self, is_gzip: bool) -> None:
+        """The rest of a reply that is too long isn't even received."""
+        data = os.urandom(2**20)
+        body = io.BytesIO(gzip.compress(data) if is_gzip else data)
+        response = _streamed_response(body, is_gzip)
+        with patch("aea_ledger_ethereum.chainlist.MAX_CHAINLIST_BYTES", 1000), patch(
+            URLOPEN, return_value=response
+        ):
+            assert _SharedList().get() == []
+        assert body.tell() < len(body.getvalue()) / 2
+
+    def test_force_refresh_downloads_again(self) -> None:
+        """A forced refresh downloads even when the list is recent."""
+        network = FakeNetwork(RPC_LIST)
+        with patch(URLOPEN, side_effect=network):
+            ChainlistRPC().fetch_data()
+            ChainlistRPC().fetch_data(force_refresh=True)
+        assert network.downloads == 2
+
+    def test_list_refreshed_after_ttl(self) -> None:
+        """An expired list is downloaded again."""
+        network = FakeNetwork([{"chainId": 1, "rpc": [{"url": RPC_URL}]}])
+        with patch(URLOPEN, side_effect=network), patch(
+            "aea_ledger_ethereum.chainlist.time.monotonic", return_value=1.0
+        ) as clock:
+            assert ChainlistRPC().get_rpcs(CHAIN_ID) == []
+            network.rpc_list = RPC_LIST
+            clock.return_value += CACHE_TTL - 1
+            assert ChainlistRPC().get_rpcs(CHAIN_ID) == []
+            assert network.downloads == 1
+            clock.return_value += 1
+            assert ChainlistRPC().get_rpcs(CHAIN_ID)
+        assert network.downloads == 2
+
+    @pytest.mark.parametrize(
+        "reply",
+        [
+            None,
+            [],
+            {"error": "rate limited"},
+            ["rate limited"],
+            [{"error": "rate limited"}],
+            [{"chainId": str(CHAIN_ID), "rpc": []}],
+            [{"chainId": CHAIN_ID, "rpc": None}],
+            [{"chainId": CHAIN_ID, "rpc": {}}],
+            [{"chainId": CHAIN_ID, "rpc": [RPC_URL]}],
+            [{"chainId": CHAIN_ID, "rpc": [RPC_URL]}, {"chainId": 7, "rpc": []}],
+            [{"chainId": CHAIN_ID, "rpc": [{"uri": RPC_URL}]}],
+            [{"chainId": CHAIN_ID, "rpc": [{"url": "http://rpc.example.com"}]}],
+            [{"chainId": CHAIN_ID, "rpc": [{"url": "https://rpc.com/${API_KEY}"}]}],
+        ],
+    )
+    def test_refresh_failure_keeps_list_in_memory(
+        self, reply: Any, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """After a failed refresh the older list is used, and still probed."""
+        network = FakeNetwork(RPC_LIST)
+        with patch(URLOPEN, side_effect=network), patch(
+            "aea_ledger_ethereum.chainlist.time.monotonic", return_value=1.0
+        ) as clock:
+            assert enrich_rpc_urls([], chain_id=CHAIN_ID) == [RPC_URL]
+            network.rpc_list = reply
+            clock.return_value += CACHE_TTL
+            assert enrich_rpc_urls([], chain_id=CHAIN_ID) == [RPC_URL]
+            network.results["eth_chainId"] = "0x1"
+            assert enrich_rpc_urls([], chain_id=CHAIN_ID) == []
+            assert "download failed, keeping the older list: " in caplog.text
+            clock.return_value += DOWNLOAD_RETRY_DELAY - 1
+            ChainlistRPC().fetch_data()
+            assert network.downloads == 2
+            clock.return_value += 1
+            ChainlistRPC().fetch_data()
+            assert network.downloads == 3
+
+    @pytest.mark.parametrize(
+        "entry", ["bad", {"chainId": 7, "rpc": None}, {"chainId": "7", "rpc": []}]
+    )
+    def test_malformed_entry_is_left_out(
+        self, entry: Any, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """A malformed entry is left out; the other chains are kept."""
+        with patch(URLOPEN, side_effect=FakeNetwork([entry, *RPC_LIST])):
+            assert _SharedList().get() == RPC_LIST
+        assert f"left out 1 malformed entries: {[entry]}" in caplog.text
+
+    def test_wall_clock_does_not_time_the_download(self) -> None:
+        """Correcting the system clock neither delays nor repeats a download."""
+        network = FakeNetwork(RPC_LIST)
+        shared = _SharedList()
+        with patch(URLOPEN, side_effect=network), patch(
+            "aea_ledger_ethereum.chainlist.time.monotonic", return_value=-5.0
+        ) as clock, patch(
+            "aea_ledger_ethereum.chainlist.time.time", return_value=1e9
+        ) as wall_clock:
+            shared.get()
+            wall_clock.return_value += 2 * CACHE_TTL
+            shared.get()
+            assert network.downloads == 1
+            wall_clock.return_value = 0.0
+            clock.return_value += CACHE_TTL
+            shared.get()
+            assert network.downloads == 2
+
+    def test_malformed_entries_are_counted_and_quoted_up_to_a_limit(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """The warning counts every malformed entry and quotes only the start."""
+        malformed = ["x" * MAX_LOGGED_REPLY, "end"]
+        network = FakeNetwork([*malformed, *RPC_LIST])
+        with patch(URLOPEN, side_effect=network), caplog.at_level("WARNING"):
+            assert _SharedList().get() == RPC_LIST
+        assert "left out 2 malformed entries: ['xxx" in caplog.text
+        assert "end" not in caplog.text
+
+    def test_chain_without_rpcs_is_kept(self, caplog: pytest.LogCaptureFixture) -> None:
+        """A chain that lists no RPCs is a valid entry."""
+        rpc_list = [{"chainId": 1}, {"chainId": 2, "rpc": []}, *RPC_LIST]
+        with patch(URLOPEN, side_effect=FakeNetwork(rpc_list)):
+            assert _SharedList().get() == rpc_list
+        assert "malformed" not in caplog.text
+
+    def test_unusable_list_is_quoted_in_the_warning(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """The warning shows the start of a reply that has no usable RPCs."""
+        reply = {"error": "x" * MAX_LOGGED_REPLY + "end"}
+        with patch(URLOPEN, side_effect=FakeNetwork(reply)):
+            assert _SharedList().get() == []
+        assert "no usable RPCs in {'error': 'xxx" in caplog.text
+        assert "end" not in caplog.text
+
+    def test_stalled_download_is_given_up(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """A download that never ends is given up, and not retried at once."""
+        is_released = threading.Event()
+        is_download_over = threading.Event()
+        is_daemon: List[bool] = []
+
+        def stalled_network(request: Any, timeout: Optional[float] = None) -> MagicMock:
+            is_daemon.append(threading.current_thread().daemon)
+            is_released.wait(timeout=10)
+            is_download_over.set()
+            return _response(RPC_LIST)
+
+        shared = _SharedList()
+        with patch("aea_ledger_ethereum.chainlist.DOWNLOAD_TIMEOUT", 0.05), patch(
+            URLOPEN, side_effect=stalled_network
+        ), caplog.at_level("WARNING"):
+            try:
+                assert shared.get() == []
+                assert shared.get() == []
+                assert not is_download_over.is_set()
+            finally:
+                is_released.set()
+
+        assert is_daemon == [True]
+        assert "Chainlist download failed, no backup RPCs: TimeoutError" in caplog.text
+
+    @pytest.mark.parametrize("rpc_list", [RPC_LIST, None])
+    def test_list_concurrent_access(self, rpc_list: Any) -> None:
+        """Two threads asking at once share one download and its result."""
+        network = FakeNetwork(rpc_list)
+        shared = _SharedList()
+        is_downloading = threading.Event()
+        is_second_waiting = threading.Event()
+
+        class SignallingLock:
+            """A lock that tells when a second thread starts waiting."""
+
+            def __init__(self) -> None:
+                self._lock = threading.Lock()
+
+            def __enter__(self) -> None:
+                if is_downloading.is_set():
+                    is_second_waiting.set()
+                self._lock.acquire()
+
+            def __exit__(self, *_: Any) -> None:
+                self._lock.release()
+
+        def slow_network(request: Any, timeout: Optional[float] = None) -> MagicMock:
+            is_downloading.set()
+            assert is_second_waiting.wait(timeout=10)
+            return network(request, timeout)
+
+        with patch(URLOPEN, side_effect=slow_network), patch.object(
+            shared, "_lock", SignallingLock()
+        ), ThreadPoolExecutor(max_workers=2) as pool:
+            first = pool.submit(shared.get)
+            assert is_downloading.wait(timeout=10)
+            second = pool.submit(shared.get)
+            assert first.result() == second.result() == (rpc_list or [])
+        assert network.downloads == 1
 
 
 # ---------------------------------------------------------------------------
@@ -411,6 +908,21 @@ class TestEnrichRpcUrls:
             "https://extra1.com",
             "https://extra2.com",
         ]
+
+    def test_enrich_returns_configured_when_none_pass(self) -> None:
+        """Only the configured RPCs are used when no candidate passes."""
+        network = FakeNetwork(RPC_LIST, eth_chainId="0x1")
+        with patch(URLOPEN, side_effect=network):
+            assert enrich_rpc_urls(["https://own.com"], chain_id=CHAIN_ID) == [
+                "https://own.com"
+            ]
+
+    def test_no_list_uses_configured(self) -> None:
+        """Only the configured RPCs are used when Chainlist is unreachable."""
+        with patch(URLOPEN, side_effect=FakeNetwork()):
+            assert enrich_rpc_urls(["https://own.com"], chain_id=CHAIN_ID) == [
+                "https://own.com"
+            ]
 
     @patch("aea_ledger_ethereum.chainlist.ChainlistRPC")
     def test_survives_failure(self, mock_cl_cls: MagicMock) -> None:

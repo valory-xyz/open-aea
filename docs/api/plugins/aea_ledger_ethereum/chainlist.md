@@ -5,9 +5,10 @@
 Chainlist RPC enrichment — fetch, probe, and rank public RPCs.
 
 Optional module that downloads public RPC endpoints from chainlist.org,
-validates them with ``eth_blockNumber`` probes, filters stale ones, and
-returns the best candidates sorted by latency.  Used as fallback RPCs
-for the RPC rotation system.
+validates them with ``eth_chainId`` and ``eth_blockNumber`` probes, filters
+stale ones, and returns the best candidates sorted by latency.  Used as
+fallback RPCs for the RPC rotation system.  The downloaded list is kept in
+memory, one copy per process.
 
 <a id="plugins.aea-ledger-ethereum.aea_ledger_ethereum.chainlist.CACHE_TTL"></a>
 
@@ -15,11 +16,41 @@ for the RPC rotation system.
 
 24 hours
 
+<a id="plugins.aea-ledger-ethereum.aea_ledger_ethereum.chainlist.DOWNLOAD_TIMEOUT"></a>
+
+#### DOWNLOAD`_`TIMEOUT
+
+seconds for the whole download
+
+<a id="plugins.aea-ledger-ethereum.aea_ledger_ethereum.chainlist.DOWNLOAD_RETRY_DELAY"></a>
+
+#### DOWNLOAD`_`RETRY`_`DELAY
+
+seconds between attempts after a failed download
+
+<a id="plugins.aea-ledger-ethereum.aea_ledger_ethereum.chainlist.MAX_CHAINLIST_BYTES"></a>
+
+#### MAX`_`CHAINLIST`_`BYTES
+
+after unpacking
+
 <a id="plugins.aea-ledger-ethereum.aea_ledger_ethereum.chainlist.PROBE_TIMEOUT"></a>
 
 #### PROBE`_`TIMEOUT
 
 seconds per probe
+
+<a id="plugins.aea-ledger-ethereum.aea_ledger_ethereum.chainlist.PROBE_ALL_TIMEOUT"></a>
+
+#### PROBE`_`ALL`_`TIMEOUT
+
+seconds for all probes together
+
+<a id="plugins.aea-ledger-ethereum.aea_ledger_ethereum.chainlist.MAX_LOGGED_REPLY"></a>
+
+#### MAX`_`LOGGED`_`REPLY
+
+characters of an unusable reply to log
 
 <a id="plugins.aea-ledger-ethereum.aea_ledger_ethereum.chainlist.MAX_BLOCK_LAG"></a>
 
@@ -40,22 +71,21 @@ don't enrich beyond this
 ```python
 def probe_rpc(
         url: str,
+        chain_id: int,
         timeout: float = PROBE_TIMEOUT) -> Optional[Tuple[str, float, int]]
 ```
 
-Probe *url* with ``eth_blockNumber``.
-
-Returns ``(url, latency_ms, block_number)`` on success, ``None`` on
-failure.
+Probe *url* for its chain ID and latest block.
 
 **Arguments**:
 
 - `url`: RPC endpoint URL to probe.
-- `timeout`: request timeout in seconds.
+- `chain_id`: numeric EVM chain identifier the RPC must serve.
+- `timeout`: socket timeout in seconds, shared by both requests.
 
 **Returns**:
 
-tuple of (url, latency_ms, block_number) or None on failure.
+(url, latency_ms, block_number), or None if any check fails.
 
 <a id="plugins.aea-ledger-ethereum.aea_ledger_ethereum.chainlist.RPCNode"></a>
 
@@ -79,6 +109,36 @@ def is_tracking() -> bool
 
 True if the RPC is known to track user data.
 
+<a id="plugins.aea-ledger-ethereum.aea_ledger_ethereum.chainlist._SharedList"></a>
+
+## `_`SharedList Objects
+
+```python
+class _SharedList()
+```
+
+The downloaded list, shared by every thread of this process.
+
+<a id="plugins.aea-ledger-ethereum.aea_ledger_ethereum.chainlist._SharedList.__init__"></a>
+
+#### `__`init`__`
+
+```python
+def __init__() -> None
+```
+
+Initialise with nothing downloaded.
+
+<a id="plugins.aea-ledger-ethereum.aea_ledger_ethereum.chainlist._SharedList.get"></a>
+
+#### get
+
+```python
+def get(force_refresh: bool = False) -> List[Dict[str, Any]]
+```
+
+Return the list, downloading it when due or forced.
+
 <a id="plugins.aea-ledger-ethereum.aea_ledger_ethereum.chainlist.ChainlistRPC"></a>
 
 ## ChainlistRPC Objects
@@ -87,7 +147,7 @@ True if the RPC is known to track user data.
 class ChainlistRPC()
 ```
 
-Fetcher and parser for Chainlist RPC data with local caching.
+Fetcher and parser for Chainlist RPC data.
 
 <a id="plugins.aea-ledger-ethereum.aea_ledger_ethereum.chainlist.ChainlistRPC.__init__"></a>
 
@@ -107,7 +167,7 @@ Initialise with empty RPC data.
 def fetch_data(force_refresh: bool = False) -> None
 ```
 
-Fetch RPC data from chainlist.org (cached for 24h).
+Load the RPC data, reusing the in-memory list until it expires.
 
 <a id="plugins.aea-ledger-ethereum.aea_ledger_ethereum.chainlist.ChainlistRPC.get_rpcs"></a>
 
@@ -134,7 +194,7 @@ Return Chainlist RPCs filtered, probed, and sorted by quality.
 Pipeline:
 1. Fetch HTTPS RPCs from Chainlist for *chain_id*.
 2. Filter out template URLs, duplicates, and non-HTTPS.
-3. Probe top candidates in parallel with ``eth_blockNumber``.
+3. Probe top candidates in parallel for their chain ID and latest block.
 4. Discard stale RPCs (block number lagging behind median).
 5. Return up to *max_results* URLs sorted by latency.
 

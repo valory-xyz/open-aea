@@ -9,6 +9,21 @@ Below we describe the additional manual steps required to upgrade between differ
 
 ### Upgrade guide
 
+## `v2.2.10` to `v2.2.11`
+
+This release changes the signature of one helper in `open-aea-ledger-ethereum`. Agents that don't call it need no change.
+
+- `aea_ledger_ethereum.chainlist.probe_rpc` takes the chain ID as its second argument: `probe_rpc(url, chain_id, timeout)`. It returns `None` unless the RPC serves that chain. If you pass `timeout` by position, move it to third place.
+- Backup RPCs from Chainlist are used only if they serve the requested chain. RPCs that you configured are not probed.
+- The Chainlist download sends `User-Agent: open-aea`, which Chainlist accepts. Agents that had no backup RPCs because the download was refused start using them.
+- The Chainlist download is kept in memory for 24 hours, once per process. The `aea_chainlist_cache` folder in the system temp folder is no longer read or written, and can be deleted.
+
+### Concrete upgrade steps
+
+- `pip install --upgrade "open-aea[all]==2.2.11"` (and the same `2.2.11` pin for any other `open-aea-*` plugin you use).
+- `aea --version` should report `2.2.11`.
+- If you call `probe_rpc`, pass the chain ID. No agent / config edits are required.
+
 ## `v2.2.9` to `v2.2.10`
 
 This is a non-breaking patch release.
