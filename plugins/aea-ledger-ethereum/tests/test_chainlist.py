@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 # ------------------------------------------------------------------------------
 #
-#   Copyright 2024-2026 Valory AG
+#   Copyright 2024-2027 Valory AG
 #
 #   Licensed under the Apache License, Version 2.0 (the "License");
 #   you may not use this file except in compliance with the License.
@@ -638,6 +638,13 @@ class TestFetchData:
             assert [node.url for node in ChainlistRPC().get_rpcs(CHAIN_ID)] == [RPC_URL]
         request = urlopen.call_args.args[0]
         assert request.get_header("Accept-encoding") == "gzip"
+
+    def test_list_is_requested_with_own_user_agent(self) -> None:
+        """The request names its client, as Chainlist refuses Python's default."""
+        network = FakeNetwork(RPC_LIST)
+        with patch(URLOPEN, side_effect=network) as urlopen:
+            ChainlistRPC().fetch_data()
+        request = urlopen.call_args.args[0]
         assert request.get_header("User-agent") == "open-aea"
 
     @pytest.mark.parametrize("is_gzip", [False, True])
