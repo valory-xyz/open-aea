@@ -15,6 +15,7 @@ This release changes the signature of one helper in `open-aea-ledger-ethereum`. 
 
 - `aea_ledger_ethereum.chainlist.probe_rpc` takes the chain ID as its second argument: `probe_rpc(url, chain_id, timeout)`. It returns `None` unless the RPC serves that chain. If you pass `timeout` by position, move it to third place.
 - Backup RPCs from Chainlist are used only if they serve the requested chain. RPCs that you configured are not probed.
+- The Chainlist download sends `User-Agent: open-aea`, which Chainlist accepts. Agents that had no backup RPCs because the download was refused start using them.
 - The Chainlist download is kept in memory for 24 hours, once per process. The `aea_chainlist_cache` folder in the system temp folder is no longer read or written, and can be deleted.
 
 ### Concrete upgrade steps

@@ -638,6 +638,7 @@ class TestFetchData:
             assert [node.url for node in ChainlistRPC().get_rpcs(CHAIN_ID)] == [RPC_URL]
         request = urlopen.call_args.args[0]
         assert request.get_header("Accept-encoding") == "gzip"
+        assert request.get_header("User-agent") == "open-aea"
 
     @pytest.mark.parametrize("is_gzip", [False, True])
     @pytest.mark.parametrize("size, expected", [(1000, RPC_LIST), (1001, [])])

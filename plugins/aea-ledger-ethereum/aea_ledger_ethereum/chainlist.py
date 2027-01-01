@@ -288,8 +288,12 @@ def _has_usable_rpc(chain: Dict[str, Any]) -> bool:
 
 def _download_list() -> List[Dict[str, Any]]:
     """Download the list of chains, leaving out malformed entries."""
+    # Chainlist refuses Python's default user agent.
     # Compressed, so that slow links finish within DOWNLOAD_TIMEOUT.
-    req = urllib.request.Request(CHAINLIST_URL, headers={"Accept-Encoding": "gzip"})
+    req = urllib.request.Request(
+        CHAINLIST_URL,
+        headers={"User-Agent": "open-aea", "Accept-Encoding": "gzip"},
+    )
     with urllib.request.urlopen(req, timeout=DOWNLOAD_TIMEOUT) as resp:  # nosec B310
         is_gzip = resp.headers.get("Content-Encoding") == "gzip"
         reader = gzip.GzipFile(fileobj=resp) if is_gzip else resp
